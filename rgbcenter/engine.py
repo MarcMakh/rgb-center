@@ -1,0 +1,588 @@
+"""Turns the config into light: renders frames and feeds each device."""
+from __future__ import annotations
+
+import ctypes
+import logging
+import threading
+import time
+
+import numpy as np
+
+from . import config as cfgmod
+from .effects import CYCLE_RATE, EFFECTS, level, render
+from .msi import HEADERS
+
+log = logging.getLogger("rgbcenter")
+FPS, RAM_FPS = 40, 12
+FADE = 0.2                  # seconds to cross from one look to the next
+TEMP_BANDS = {"gpu": (50, 65), "cpu": (65, 95)}
+# the card saves every change, so it only gets cool / warm / hot
+GPU_BAND_TEMPS, GPU_BAND_HOLD = (40, 58, 75), 60
+ALERT_HOLD, ALERT_CLEAR, ALERT_DROP = 5, 10, 5   # s too hot to start, s cooler to end, degrees cooler
+ALERT_PULSE = 1.4           # seconds per pulse: a slow swell, never a strobe
+# Closest effect each device can run by itself.
+GPU_MAP = {"static": "static", "gradient": "glide", "rainbow": "prism", "cycle": "fade", "breathing": "breathe",
+           "comet": "beacon", "twinkle": "bokeh", "fire": "static", "temperature": "static",
+           "screen": "static"}
+MSI_MAP = {"static": "static", "gradient": "wave", "rainbow": "wave", "cycle": "wave", "breathing": "breathing",
+           "comet": "meteor", "twinkle": "lightning", "fire": "fire", "temperature": "static",
+           "screen": "static"}
+
+
+def rgb(h):
+    return tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def coords(leds, units, reverse, flow, first, size):
+    """Pattern position of each LED; every whole number starts the pattern again.
+
+    The repeat is a fixed number of LEDs, not the configured total, so a wrong
+    LED count cannot stretch a pattern until a fan shows a single colour.
+    """
+    i = np.arange(leds)
+    if flow != "each":
+        return (first + (leds - 1 - i if reverse else i)) / size
+    per = max(1, leds // max(1, units))
+    unit = np.minimum(i // per, units - 1)
+    n = np.where(unit == units - 1, leds - per * (units - 1), per)
+    p = (i - unit * per) / n
+    if reverse:
+        p = 1 - p - 1 / n
+    # Whole repeats only, so the pattern joins up around a fan.
+    return p * np.maximum(1, np.round(n / size))
+
+
+class GpuTemp:
+    def __init__(self):
+        self.h = None
+        try:
+            self.n = ctypes.WinDLL("nvml.dll")
+            h = ctypes.c_void_p()
+            if self.n.nvmlInit_v2() == 0 and self.n.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(h)) == 0:
+                self.h = h
+        except (OSError, AttributeError):
+            pass
+
+    def read(self):
+        t = ctypes.c_uint()
+        if self.h and self.n.nvmlDeviceGetTemperature(self.h, 0, ctypes.byref(t)) == 0:
+            return t.value
+        return None
+
+
+class Engine:
+    def __init__(self, path, msi, gpu, ram, temp=None, cpu=None, screen=None):
+        self.path, self.msi, self.gpu, self.ram = path, msi, gpu, ram
+        self.cfg = cfgmod.load(path)
+        self.lock = threading.RLock()
+        self.stop_evt = threading.Event()
+        self.wake = threading.Event()
+        self.identify = None                    # {"header", "part", "until"}
+        self.frames: dict[str, np.ndarray] = {}
+        self.errors = {"msi": "", "gpu": "", "ram": ""}
+        self.temp = temp or GpuTemp()
+        self.cpu, self.screen = cpu, screen
+        self._seen = self._shown = None         # screen colours: latest, and smoothed
+        self.displays, self.errors["screen"] = [], ""
+        self.ctx = {"gpu_temp": None, "cpu_temp": None}
+        self.fps = 0.0
+        self._phase: dict[str, float] = {}
+        self._rev = 0
+        self._gpu_due = 0.0
+        self._gpu_wake, self._gpu_changed = threading.Event(), 0.0
+        self._band, self._band_since = None, 0.0
+        self.alert = None                       # {"source", "temp", "limit", "test"} while lights warn
+        self._hot: dict[str, float] = {}        # source -> since when it has been too hot
+        self._cool_since = self._test_until = 0.0
+        self._taps: list[float] = []            # when the card was seen red
+        self._looks: dict[str, dict] = {}       # key -> what is showing, for fades
+        self._fade_end = 0.0
+        self._save_due = 0.0
+        self.threads = []
+
+    @property
+    def cfg(self):
+        return self._cfg
+
+    @cfg.setter
+    def cfg(self, c):
+        self._cfg, self.live = c, cfgmod.stilled(c)     # settings as chosen, and what is shown
+
+    # -- control ----------------------------------------------------------
+    def start(self):
+        for f in (self._msi_loop, self._ram_loop, self._slow_loop) + ((self._cpu_loop,) if self.cpu else ()) + (
+                (self._screen_loop,) if self.screen else ()):
+            t = threading.Thread(target=f, daemon=True, name=f.__name__)
+            t.start()
+            self.threads.append(t)
+
+    def update(self, raw):
+        new = cfgmod.clean(raw)
+        with self.lock:
+            now = time.monotonic()
+            new["gpu"]["sync"] = self.cfg["gpu"]["sync"]    # only tap() changes this, not a stale window
+            gpu_keys = ("on", "still", "brightness", "scene", "gpu")
+            if any(new[k] != self.cfg[k] for k in gpu_keys):
+                # Sliders and colour pickers send a stream of values: let them settle.
+                # The first value of a burst still goes straight out, so one click is never late.
+                burst = now - self._gpu_changed < 0.35 and self._dragging(self.cfg, new)
+                self._gpu_due, self._gpu_changed = now + (0.35 if burst else 0), now
+                self._gpu_wake.set()
+                if any(new["scene"][k] != self.cfg["scene"][k] for k in ("effect", "source")):
+                    src = new["scene"]["source"]
+                    self._band = self._band_for(self.ctx[src + "_temp"], src)
+            self.cfg = new
+            self._rev += 1
+            self._save_due = now + 0.5
+        self.wake.set()
+        return new
+
+    # -- matching the card's own clock ------------------------------------
+    def _sync_speed(self, c):
+        """The card's speed if it is running its own colour cycle alongside ours, else None."""
+        if c["scene"]["effect"] != "cycle" or c["gpu"]["mode"] != "follow" or not c["on"]:
+            return None
+        return str(self.gpu_settings(c)["speed"])
+
+    def _sync(self, c):
+        return c["gpu"]["sync"].get(self._sync_speed(c))
+
+    def _card_hue(self, c, now):
+        """Where the card is in its cycle, or None if that is not known."""
+        s, start = self._sync(c), getattr(self.gpu, "shown_at", None)
+        if not s or start is None:
+            return None
+        return (now - start - s["offset"]) / s["period"] * (-1 if s["reverse"] else 1)
+
+    def tap(self, action="red", now=None):
+        """The user says the card is red right now. Two or more taps give its rhythm."""
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            c, sp = self.cfg, self._sync_speed(self.live)
+            start = getattr(self.gpu, "shown_at", None)
+            if sp is None:
+                raise ValueError("choose Colour cycle, with the card matching everything else")
+            table = dict(c["gpu"]["sync"])
+            if action == "reset":
+                table.pop(sp, None)
+                self._taps = []
+            elif action == "reverse":
+                if sp in table:
+                    table[sp] = {**table[sp], "reverse": not table[sp]["reverse"]}
+            else:
+                if start is None:
+                    raise ValueError("the card is still starting; try again in a moment")
+                self._taps = [t for t in self._taps if t > start] + [now]
+                t, old = self._taps, table.get(sp)
+                period = old["period"] if old else t[1] - t[0] if len(t) > 1 else None
+                if period is not None:
+                    if period < 0.5:
+                        self._taps = [now]
+                        raise ValueError("that was too quick; tap once each time the card turns red")
+                    offset = t[0]
+                    if len(t) > 1:
+                        # Fit all taps: the longer they span, the smaller one late tap counts.
+                        n = np.round((np.array(t) - t[0]) / period)
+                        if n[-1] > 0:
+                            period, rel = (float(x) for x in np.polyfit(n, np.array(t) - t[0], 1))
+                            offset = t[0] + rel
+                    table[sp] = {"period": period, "offset": (offset - start) % period,
+                                 "reverse": bool(old and old["reverse"])}
+            self.cfg = {**c, "gpu": {**c["gpu"], "sync": cfgmod.clean_sync(table)}}
+            self._rev += 1
+            self._save_due = now + 0.5
+        return self.sync_status()
+
+    def sync_status(self):
+        s = self._sync(self.live)
+        return {"taps": len(self._taps), "period": round(s["period"], 2) if s else None,
+                "reverse": bool(s and s["reverse"])}
+
+    @staticmethod
+    def _dragging(old, new):
+        a, b = old["scene"], new["scene"]
+        if (old["on"], old["still"], a["source"], old["gpu"]["mode"], a["effect"], len(a["colors"])) != \
+                (new["on"], new["still"], b["source"], new["gpu"]["mode"], b["effect"], len(b["colors"])):
+            return False
+        return sum(x != y for x, y in zip(a["colors"], b["colors"])) < 2    # two at once is a preset
+
+    @staticmethod
+    def _band_for(temp, source="gpu"):
+        return None if temp is None else sum(temp >= x for x in TEMP_BANDS[source])
+
+    def set_identify(self, header, part=None):
+        self.identify = {"header": header, "part": part, "until": time.monotonic() + 120} if header in HEADERS else None
+        self.wake.set()
+
+    def stop(self):
+        """Hand the lights over to the hardware, then stop."""
+        self.stop_evt.set()
+        self.wake.set()
+        for t in self.threads:
+            t.join(2)
+        if self._save_due:
+            cfgmod.save(self.path, self.cfg)
+            self._save_due = 0.0
+        try:
+            if self.msi.connected:
+                self._hand_over()
+                self.msi.close()
+        except (OSError, ValueError) as e:
+            log.warning("hand-over failed: %s", e)
+        self.ram.close()
+
+    def _hand_over(self):
+        c = self.live
+        for h, parts in c["headers"].items():
+            if not parts:
+                continue
+            s = parts[0]["scene"] or c["scene"]
+            mode = MSI_MAP[s["effect"]] if c["on"] and c["brightness"] else "off"
+            cols = [rgb(x) for x in s["colors"]]
+            self.msi.set_effect(h, mode, cols[:1] if mode in ("static", "breathing") else cols,
+                                speed=s["speed"] // 34, brightness=max(1, round(c["brightness"] / 20)),
+                                rainbow=s["effect"] in ("rainbow", "cycle"), reverse=s["reverse"],
+                                leds=sum(p["leds"] for p in parts))
+        self.msi.flush()
+
+    # -- rendering --------------------------------------------------------
+    def _advance(self, dt, c):
+        for key, shown in (("gpu_temp", "temp"), ("cpu_temp", "temp_cpu")):
+            raw = self.ctx[key]
+            if raw is not None:     # glide between readings; keep the last one if a read fails
+                now = self.ctx.get(shown, raw)
+                self.ctx[shown] = now + (raw - now) * min(1.0, dt / 2)
+
+        s = self._screen_scene(c)
+        if s and self._seen is not None:
+            if self._shown is None:
+                self._shown = self._seen
+            tau = 0.9 * 0.06 ** (s["speed"] / 100)      # 0.9 s when slow, 0.05 s when quick
+            self._shown = self._shown + (self._seen - self._shown) * (1 - np.exp(-dt / tau))
+
+        def step(key, s):
+            self._phase[key] = self._phase.get(key, 0.0) + dt * 0.25 * 12 ** (s["speed"] / 100)
+        step("main", c["scene"])
+        hue = self._card_hue(c, time.monotonic())
+        if hue is not None:         # everything else follows the card
+            self._phase["main"] = hue / CYCLE_RATE
+        for parts in c["headers"].values():
+            for p in parts:
+                if p["scene"]:
+                    step(p["id"], p["scene"])
+
+    def _part(self, c, key, scene, leds, units, reverse, first):
+        if self.alert and c["on"]:
+            swell = 0.5 - 0.5 * np.cos(time.monotonic() / ALERT_PULSE * 2 * np.pi)
+            f = np.zeros((leds, 3), np.uint8)
+            f[:, 0] = round(255 * max(c["brightness"], 50) / 100 * (0.06 + 0.94 * swell))
+            return f
+        s = scene or c["scene"]
+        t = self._phase.get(key if scene else "main", 0.0)
+        u = coords(leds, units, reverse != s["reverse"], s["flow"], first, s["size"])
+        cols = [tuple(v / 255 for v in rgb(x)) for x in s["colors"]]
+        b = c["brightness"] / 100 if c["on"] else 0
+        ctx = {"temp": self.ctx.get("temp_cpu" if s["source"] == "cpu" else "temp"), "source": s["source"], "screen": self._shown, "spread": s["spread"]}
+        return render(s["effect"], u, np.arange(first, first + leds, dtype=float), t, cols, b, ctx)
+
+    def _fade(self, key, frame, c, scene):
+        """Cross-fade when the look changes, instead of cutting straight to it."""
+        s, now = scene or c["scene"], time.monotonic()
+        look = (c["on"], c["brightness"], s["effect"], tuple(s["colors"]), s["reverse"], s["flow"], s["size"], s["source"],
+                s["spread"], bool(self.alert))
+        st = self._looks.get(key)
+        if st is None or st["shown"].shape != frame.shape:
+            st = self._looks[key] = {"look": look, "old": frame, "start": -FADE, "shown": frame}
+        if st["look"] != look:
+            st.update(look=look, old=st["shown"], start=now)
+            self._fade_end = now + FADE + 0.1
+        k = (now - st["start"]) / FADE
+        if k < 1:
+            frame = (st["old"] * (1 - k) + frame * k + 0.5).astype(np.uint8)
+        st["shown"] = frame
+        return frame
+
+    def _header_frames(self, c):
+        out, first = {}, 0
+        ident = self.identify
+        if ident and time.monotonic() > ident["until"]:
+            ident = self.identify = None
+        for h, parts in c["headers"].items():
+            bufs = []
+            for p in parts:
+                if ident:
+                    f = np.zeros((p["leds"], 3), np.uint8)
+                    if h == ident["header"] and ident["part"] in (None, p["id"]):
+                        f[:] = (90, 90, 90)
+                        f[-1] = (255, 0, 0)     # marks the last LED while counting
+                else:
+                    f = self._part(c, p["id"], p["scene"], p["leds"], p["units"], p["reverse"], first)
+                    f = self._fade(p["id"], f, c, p["scene"])
+                bufs.append(f)
+                self.frames[p["id"]] = f
+                first += p["leds"]
+            f = np.concatenate(bufs) if bufs else np.zeros((1, 3), np.uint8)
+            # Always send the full strip so LEDs past the configured end go dark.
+            out[h] = np.vstack([f, np.zeros((HEADERS[h][4] - len(f), 3), np.uint8)])
+        return out
+
+    # -- device threads ---------------------------------------------------
+    def _msi_loop(self):
+        last, sent, rev, check, refresh = time.monotonic(), {}, -1, 0.0, 0.0
+        while not self.stop_evt.is_set():
+            now = time.monotonic()
+            dt, last = min(now - last, 0.25), now
+            c = self.live
+            self._advance(dt, c)
+            try:
+                if not self.msi.connected:
+                    self.msi.open()
+                    for h in HEADERS:
+                        self.msi.set_direct(h, HEADERS[h][4])
+                    self.msi.flush()
+                    self.errors["msi"], sent, check = "", {}, now + 5
+                elif now > check:
+                    # Sleep or another RGB app can drop the board out of direct mode.
+                    check = now + 5
+                    cur = self.msi.read_config()
+                    if any(cur[HEADERS[h][0] * 16 + 1] != 9 for h in HEADERS):
+                        log.info("board left direct mode; reconnecting")
+                        self.msi.close()
+                        continue
+                frames = self._header_frames(c)
+                force = now > refresh
+                if force:
+                    refresh = now + 2
+                for h, f in frames.items():
+                    b = f.tobytes()
+                    if force or sent.get(h) != b:
+                        self.msi.send_leds(h, f.tolist())
+                        sent[h] = b
+            except (OSError, ValueError) as e:
+                self.errors["msi"] = str(e) or "connection lost"
+                self.msi.close()
+                self._header_frames(c)
+                self.stop_evt.wait(3)
+                continue
+            took = time.monotonic() - now
+            animated = self.identify is None and c["on"] and (self.alert or any(
+                EFFECTS[s["effect"]][4] for s in
+                [c["scene"]] + [p["scene"] for ps in c["headers"].values() for p in ps if p["scene"]]))
+            self.fps = 0.9 * self.fps + 0.1 / max(took, 1 / FPS)
+            if animated or self._rev != rev or now < self._fade_end:
+                rev = self._rev
+                self.stop_evt.wait(max(0.001, 1 / FPS - took))
+            else:
+                self.wake.wait(0.25)
+                self.wake.clear()
+
+    def _ram_loop(self):
+        sent, retry, last = {}, 0.0, time.monotonic()
+        while not self.stop_evt.is_set():
+            now = time.monotonic()
+            dt, last = min(now - last, 0.25), now
+            c = self.live
+            s = c["ram"]["scene"]
+            if s:
+                self._phase["ram"] = self._phase.get("ram", 0.0) + dt * 0.25 * 12 ** (s["speed"] / 100)
+            if not self.ram.connected:
+                if now >= retry:
+                    retry = now + 5
+                    try:
+                        self.ram.open()
+                        self.errors["ram"], sent = "", {}
+                    except Exception as e:      # openrgb-python raises many types
+                        self.errors["ram"] = str(e) or type(e).__name__
+                self.stop_evt.wait(0.5)
+                continue
+            try:
+                counts = self.ram.leds()
+                for i, n in enumerate(counts):
+                    f = self._part(c, "ram", s, n, 1, False, i * n)
+                    f = np.zeros_like(f) if self.identify else self._fade(f"ram{i}", f, c, s)
+                    self.frames[f"ram{i}"] = f
+                    b = f.tobytes()
+                    if sent.get(i) != b:
+                        self.ram.send(i, f.tolist())
+                        sent[i] = b
+            except Exception as e:
+                self.errors["ram"] = str(e) or type(e).__name__
+                self.ram.close()
+            self.stop_evt.wait(1 / RAM_FPS)
+
+    def gpu_settings(self, c):
+        g, s = c["gpu"], c["scene"]
+        b = c["brightness"] if c["on"] else 0
+        if g["mode"] == "off" or not b:
+            return dict(mode="static", c1=(0, 0, 0), brightness=0)
+        if self.alert:
+            return dict(mode="breathe", c1=(255, 0, 0), brightness=max(b, 50), speed=70)
+        if g["mode"] != "follow":
+            return dict(mode=g["mode"], c1=rgb(g["color"]), brightness=b, speed=g["speed"])
+        cols = [rgb(x) for x in s["colors"]]
+        if s["effect"] in ("gradient", "comet", "breathing"):
+            cols = [tuple(int(v) for v in x) for x in np.rint(level(np.array(cols) / 255) * 255)]
+        c1 = (255, 70, 0) if s["effect"] == "fire" else cols[0]
+        if s["effect"] == "temperature":
+            t = GPU_BAND_TEMPS[self._band or 0]
+            c1 = tuple(int(x) for x in render("temperature", np.zeros(1), np.zeros(1), 0, [], 1.0, {"temp": t})[0])
+        c2 = cols[1] if len(cols) > 1 else (0, 0, 0)
+        # One colour cannot flow: the card would glide between it and black, i.e. flash.
+        mode = "static" if s["effect"] == "gradient" and len(cols) < 2 else GPU_MAP[s["effect"]]
+        if mode in ("fade", "prism"):       # these ignore colours: do not restart them over one
+            c1, c2 = (255, 0, 0), (0, 0, 0)
+        return dict(mode=mode, c1=c1, c2=c2, brightness=b,
+                    speed=max(0, min(100, s["speed"] + 2 * g["pace"])),
+                    direction=0 if s["reverse"] else 1)
+
+    def _slow_loop(self):
+        """GPU writes, temperature and saving: nothing here needs to be quick."""
+        retry = temp_due = 0.0
+        while not self.stop_evt.is_set():
+            now = time.monotonic()
+            if now >= temp_due:
+                temp_due = now + 2
+                self.ctx["gpu_temp"] = self.temp.read()
+                self._track_band(now)
+                self._track_alert(now)
+            if not self.gpu.connected and now >= retry:
+                retry = now + 30
+                try:
+                    self.gpu.open()
+                    self.errors["gpu"] = ""
+                    self._gpu_due = now     # catch up; skipped if the card already matches
+                except (OSError, AttributeError) as e:
+                    self.errors["gpu"] = str(e)
+            if self.gpu.connected and self._gpu_due and now >= self._gpu_due:
+                with self.lock:
+                    self._gpu_due, c = 0.0, self.live
+                try:
+                    look = self.gpu_settings(c)
+                    if self._sync_speed(c) and getattr(self.gpu, "shown_at", None) is None:
+                        look["restart"] = True      # once per start: we must know when its cycle began
+                    self.gpu.set_look(**look)
+                    self.errors["gpu"] = ""
+                except OSError as e:
+                    self.errors["gpu"] = str(e)
+                    log.warning("GPU: %s", e)
+            if self._save_due and now >= self._save_due:
+                with self.lock:
+                    self._save_due, c = 0.0, self.cfg
+                try:
+                    cfgmod.save(self.path, c)
+                except OSError as e:
+                    log.error("could not save settings: %s", e)
+            self._gpu_wake.wait(0.1)
+            self._gpu_wake.clear()
+
+    def _cpu_loop(self):
+        while not self.stop_evt.is_set():
+            self.ctx["cpu_temp"] = self.cpu.read()
+            self.stop_evt.wait(2 if self.ctx["cpu_temp"] is not None else 5)
+
+    @staticmethod
+    def _screen_scene(c):
+        """The first look that needs the screen, or None: nothing is captured otherwise."""
+        if not c["on"]:
+            return None
+        looks = [c["scene"], c["ram"]["scene"]] + [p["scene"] for ps in c["headers"].values() for p in ps]
+        return next((s for s in looks if s and s["effect"] == "screen"), None)
+
+    def _screen_loop(self):
+        from .screen import columns
+        ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+        try:
+            self.displays = self.screen.displays()
+        except OSError as e:
+            log.warning("screens: %s", e)
+        while not self.stop_evt.is_set():
+            s = self._screen_scene(self.live)
+            if s is None:
+                if self.screen.display is not None:
+                    self.screen.close()
+                    self._seen = self._shown = None
+                self.stop_evt.wait(0.2)
+                continue
+            try:
+                if self.screen.display != s["display"]:
+                    self.screen.open(s["display"])
+                img = self.screen.grab()
+                if img is not None:
+                    self._seen = columns(img)
+                self.errors["screen"] = ""
+                self.stop_evt.wait(0.04)
+            except OSError as e:
+                # Normal while Windows is locked, asks for permission, or changes resolution.
+                if not self.errors["screen"]:
+                    log.info("screen: %s", e)
+                self.errors["screen"] = str(e)
+                self.screen.close()
+                self.stop_evt.wait(1)
+        self.screen.close()
+
+    def _track_band(self, now):
+        """Recolour the card only once it has stayed cooler or hotter for a while."""
+        scene = self.live["scene"]
+        band = self._band_for(self.ctx[scene["source"] + "_temp"], scene["source"])
+        if band is None or band == self._band:
+            self._band_since = now
+        elif self._band is None or now - self._band_since >= GPU_BAND_HOLD:
+            self._band, self._band_since = band, now
+            if scene["effect"] == "temperature" and self.cfg["gpu"]["mode"] == "follow":
+                self._gpu_due = now
+
+    def _track_alert(self, now):
+        """Start after ALERT_HOLD s too hot; end once clearly cooler, so it cannot flicker on and off."""
+        a, before = self.cfg["alert"], self.alert
+        temps = {s: self.ctx[s + "_temp"] for s in ("cpu", "gpu")}
+        for s, t in temps.items():
+            if a["on"] and t is not None and t >= a[s]:
+                self._hot.setdefault(s, now)
+            else:
+                self._hot.pop(s, None)
+        due = [s for s, since in self._hot.items() if now - since >= ALERT_HOLD]
+        if due:
+            s = max(due, key=lambda x: temps[x] - a[x])
+            self.alert = {"source": s, "temp": temps[s], "limit": a[s], "test": False}
+            self._cool_since = now
+        elif self.alert and self.alert["test"]:
+            if now >= self._test_until:
+                self.alert = None
+        elif self.alert:
+            s = self.alert["source"]
+            if temps[s] is not None:
+                self.alert = {**self.alert, "temp": temps[s]}
+                if temps[s] > a[s] - ALERT_DROP:
+                    self._cool_since = now
+            if not a["on"] or now - self._cool_since >= ALERT_CLEAR:
+                self.alert = None
+        if bool(before) != bool(self.alert):
+            x = self.alert
+            log.info("overheat alert: %s", f"{x['source']} at {x['temp']}, limit {x['limit']}" if x else "over")
+            self._alert_changed(now)
+
+    def _alert_changed(self, now):
+        self._gpu_due = now             # one saved change on the card when it starts, one when it ends
+        self._gpu_wake.set()
+        self.wake.set()
+
+    def test_alert(self):
+        """Show the warning for a few seconds."""
+        now = time.monotonic()
+        if not self.alert:
+            self._test_until = now + 7
+            self.alert = {"source": "cpu", "temp": self.ctx["cpu_temp"], "limit": self.cfg["alert"]["cpu"], "test": True}
+            self._alert_changed(now)
+
+    # -- for the UI -------------------------------------------------------
+    def status(self):
+        return {"msi": {"ok": self.msi.connected, "error": self.errors["msi"], "fps": round(self.fps)},
+                "gpu": {"ok": self.gpu.connected, "error": self.errors["gpu"], "version": self.gpu.version},
+                "ram": {"ok": self.ram.connected, "error": self.errors["ram"], "leds": self.ram.leds()},
+                "gpu_temp": self.ctx["gpu_temp"], "cpu_temp": self.ctx["cpu_temp"],
+                "cpu_error": self.cpu.error if self.cpu else "", "sync": self.sync_status(), "identify": self.identify,
+                "alert": self.alert,
+                "displays": self.displays, "screen_error": self.errors["screen"]}
+
+    def snapshot(self):
+        return {k: f.tobytes().hex() for k, f in list(self.frames.items())}

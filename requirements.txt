@@ -1,0 +1,4 @@
+hidapi==0.16.0
+numpy
+openrgb-python==0.3.8
+pywebview==6.2.1

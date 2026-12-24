@@ -1,0 +1,461 @@
+import json, sys, time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from rgbcenter import config, effects, engine, msi, zotac
+
+
+class FakeHid:
+    def __init__(self): self.sent, self.cmds, self.cfg = [], [], bytes([0x50]) + bytes(289)
+    def send_feature_report(self, d):
+        self.sent.append(d)
+        if d[0] == 0x50: self.cfg = d
+        return len(d)
+    def write(self, d): self.cmds.append(d); return len(d)
+    def read(self, n, t): return [1, 0x5A, 0, 0, 0, 0, 1]
+    def get_feature_report(self, r, n): return list(self.cfg)
+    def close(self): pass
+
+
+class Board(msi.MsiBoard):
+    def open(self):
+        self.dev = getattr(self, "fake", None) or FakeHid(); self.fake = self.dev
+        self.setup = bytearray(self.dev.cfg); self.ready_ports.clear()
+
+
+class Gpu:
+    connected, version = False, ""
+    def __init__(self): self.calls = []
+    def open(self): self.connected = True
+    def set_look(self, **k): self.calls.append(k)
+
+
+class NoRam:
+    connected = False
+    def open(self): raise OSError("off")
+    def close(self): pass
+    def leds(self): return []
+
+
+class Temp:
+    def read(self): return 50
+
+
+def make(tmp_path):
+    return engine.Engine(tmp_path / "config.json", Board(), Gpu(), NoRam(), Temp())
+
+
+def test_led_packet_layout():
+    b = Board(); b.open(); b.set_direct("JARGB2", 60); b.flush()
+    cfg = b.fake.sent[-1]
+    assert len(cfg) == 290 and cfg[0] == 0x50 and cfg[-1] == 0
+    assert cfg[17] == 9 and cfg[16 + 15] == 0x15 and cfg[32] == 60
+    b.send_leds("JARGB2", [(1, 2, 3)] * 60)
+    p = b.fake.sent[-1]
+    assert len(p) == 727 and p[:10] == bytes([0x51, 9, 4, 1, 0, 0, 60, 1, 2, 3])
+
+
+def test_board_wide_sync_is_switched_off():
+    b = Board(); b.fake = FakeHid(); cfg = bytearray(290); cfg[0] = 0x50; cfg[273], cfg[287] = 1, 0x95
+    b.fake.cfg = bytes(cfg); b.open(); b.set_effect("JAF", "static", [(9, 8, 7)]); b.flush()
+    assert b.fake.sent[-1][273] == 0 and b.fake.sent[-1][287] == 0x15
+
+
+def test_never_saves_to_flash_by_default():
+    b = Board(); b.open()
+    for h in msi.HEADERS: b.set_effect(h, "wave", rainbow=True)
+    b.flush()
+    assert all(d[-1] == 0 for d in b.fake.sent if d[0] == 0x50)
+
+
+def test_effect_touches_only_its_own_row():
+    b = Board(); b.open(); b.set_effect("JAF", "static", [(9, 8, 7)], leds=30); b.flush()
+    c = b.fake.sent[-1]
+    assert c[48 + 1:48 + 5] == bytes([2, 9, 8, 7]) and c[64] == 30
+    assert not any(c[1:49]) and not any(c[65:])
+
+
+@pytest.mark.parametrize("name", effects.EFFECTS)
+def test_effects_in_range(name):
+    for t in (0, .5, 13.7, 9999):
+        r = effects.render(name, np.linspace(0, 1, 240), np.arange(240.), t, [(1, 0, 0), (0, 0, 1)], .5, {"temp": 60})
+        assert r.shape == (240, 3) and r.dtype == np.uint8 and r.max() <= 128
+
+
+def test_effects_single_led_no_temp():
+    for n in effects.EFFECTS:
+        assert effects.render(n, np.array([0.]), np.array([0.]), 1, [(1, 1, 1)]).shape == (1, 3)
+
+
+@pytest.mark.parametrize("raw", [None, [], "x", {"headers": 5}, {"headers": {"JARGB1": [None, {"leds": 9999, "units": -4}]}},
+                                 {"scene": {"effect": "nope", "colors": ["red", 5], "speed": "x"}, "saved": [1, {}]}])
+def test_config_survives_junk(raw):
+    c = config.clean(raw)
+    assert config.clean(json.loads(json.dumps(c))) == c
+    assert all(sum(p["leds"] for p in ps) <= msi.HEADERS[h][4] for h, ps in c["headers"].items())
+
+
+def test_broken_file_is_kept(tmp_path):
+    p = tmp_path / "config.json"; p.write_text("{oops")
+    assert config.load(p)["on"] and (tmp_path / "config.broken.json").read_text() == "{oops"
+
+
+def test_coords():
+    u = engine.coords(40, 2, False, "each", 0, 30)
+    assert u[0] == 0 == u[20] and u.max() < 1
+    assert np.allclose(engine.coords(40, 2, True, "each", 0, 30)[:20], u[:20][::-1])
+    a, b = engine.coords(10, 1, False, "all", 0, 30), engine.coords(10, 1, False, "all", 10, 30)
+    assert np.isclose(b[0] - a[-1], 1 / 30)      # flows on from one part to the next
+
+
+@pytest.mark.parametrize("flow", ["all", "each"])
+@pytest.mark.parametrize("leds,units", [(240, 1), (130, 9), (16, 1)])
+@pytest.mark.parametrize("effect", ["gradient", "rainbow", "comet"])
+def test_pattern_visible_on_one_fan(tmp_path, flow, leds, units, effect):
+    """16 real LEDs must show a pattern even when Setup has the wrong count."""
+    e = make(tmp_path); c = config.clean({"scene": {"effect": effect, "colors": ["#00e5a8", "#a020f0"], "flow": flow}, "brightness": 100})
+    seen = []
+    for t in np.arange(0, 10, .25):
+        e._phase["main"] = t
+        f = e._part(c, "x", None, leds, units, False, 0)[:16].astype(int)
+        seen.append((f.max(0) - f.min(0)).max())
+    assert np.mean(seen) > 60
+
+
+def test_off_is_black_and_identify(tmp_path):
+    e = make(tmp_path); c = config.clean({"on": False})
+    assert not any(f.any() for f in e._header_frames(c).values())
+    c = config.clean({"headers": {"JARGB1": [{"id": "a", "leds": 12}]}}); e.set_identify("JARGB1")
+    f = e._header_frames(c)
+    assert tuple(f["JARGB1"][11]) == (255, 0, 0) and not f["JARGB1"][12:].any() and not f["JAF"].any()
+
+
+def test_engine_end_to_end(tmp_path):
+    e = make(tmp_path); e.start(); time.sleep(.3)
+    assert len(e.gpu.calls) == 1                 # brings the card in line once
+    c = json.loads(json.dumps(e.cfg)); c["scene"] = {"effect": "static", "colors": ["#111111"]}
+    e.update(c); time.sleep(.25)
+    assert len(e.gpu.calls) == 2                 # a new effect reaches the card at once
+    e.gpu.calls.clear(); time.sleep(.4)
+    for i in range(10):
+        c = json.loads(json.dumps(e.cfg)); c["scene"] = {"effect": "static", "colors": [f"#0{i}0000"]}; e.update(c); time.sleep(.02)
+    time.sleep(1.4)
+    assert len(e.gpu.calls) == 2                 # ten slider moves -> the first at once, then the last
+    assert e.gpu.calls[-1]["c1"] == (9, 0, 0)
+    assert json.loads((tmp_path / "config.json").read_text())["scene"]["colors"] == ["#090000"]
+    e.msi.fake.cfg = bytes([0x50]) + bytes(289)  # board reset, as after sleep
+    time.sleep(5.2)
+    assert e.msi.fake.cfg[1] == 9
+    e.stop()
+    assert e.msi.fake.cfg[1] == msi.MODES["static"] and e.msi.fake.cfg[-1] == 0
+
+
+class FakeCard(zotac.ZotacGpu):
+    """Stores looks per (profile, zone) on commit, like the real chip."""
+    def __init__(self, drop=0, blocks=True):
+        self.blocks = blocks
+        super().__init__(); self.gpu, self._write, self._read = 1, "w", "r"
+        self.regs, self.saved, self.log, self.drop = {}, {}, [], drop
+    def _xfer(self, f, reg, data):
+        key = (self.regs.get(0x20), self.regs.get(0x21))
+        if f == "r":
+            return bytes([self.saved.get(key, {}).get(reg, 0)])
+        if len(data) > 1 and not self.blocks:
+            return data
+        for i, v in enumerate(data):
+            self.log.append((reg + i, v)); self.regs[reg + i] = v
+        if reg == 0x17:
+            if self.drop: self.drop -= 1
+            else: self.saved[key] = dict(self.regs)
+        return data
+
+
+LOOK = {"mode": "glide", "c1": (0, 255, 255), "c2": (0, 0, 0), "brightness": 100, "speed": 20}
+
+
+def test_gpu_matches_firestorm_capture():
+    g = FakeCard()
+    assert g.set_look(**LOOK)
+    # Active-profile block from capture 001, bar 0x2C (FireStorm's colour-swatch number).
+    cap = {0x20: 1, 0x21: 3, 0x22: 8, 0x23: 0, 0x24: 255, 0x25: 255, 0x26: 0, 0x27: 0, 0x28: 0, 0x29: 0x64, 0x2A: 0x14,
+           0x2B: 1, 0x2C: 0, 0x2D: 1, 0x2E: 1, 0x2F: 1}
+    assert (0x16, 1) in g.log and set(g.saved) == {(0, 3), (1, 3)}
+    assert all(g.saved[1, 3][k] == v for k, v in cap.items())
+    n = len(g.log)
+    assert not g.set_look(**LOOK) and len(g.log) == n
+    g._stored = {}                               # app restarted: card already matches, so no commit
+    g.set_look(**LOOK)
+    assert 0x17 not in [r for r, _ in g.log[n:]]
+
+
+def test_gpu_falls_back_to_single_writes():
+    g = FakeCard(blocks=False)
+    assert g.set_look(**LOOK) and set(g.saved) >= {(0, 3), (1, 3)}
+    assert g.saved[1, 3][0x22] == 8 and g.saved[0, 3][0x22] == 8
+
+
+def test_gpu_retries_then_reports():
+    g = FakeCard(drop=1)
+    assert g.set_look(**LOOK) and set(g.saved) == {(0, 3), (1, 3)}
+    with pytest.raises(OSError):
+        FakeCard(drop=99).set_look(**LOOK)
+
+
+def test_http_blocks_other_sites(tmp_path):
+    import threading, urllib.error, urllib.request
+    from http.server import ThreadingHTTPServer
+    import app
+    e = make(tmp_path); srv = ThreadingHTTPServer(("127.0.0.1", 0), object)
+    port = srv.server_address[1]; srv.RequestHandlerClass = app.make_handler(e, port, lambda: None)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    def go(headers, data=None, path="/api/state"):
+        try:
+            return urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}{path}", data, headers), timeout=3).status
+        except urllib.error.HTTPError as x:
+            return x.code
+    J = {"Content-Type": "application/json"}
+    assert go({}) == 200 and go({"Host": "evil.example"}) == 403
+    assert go({**J, "Origin": "https://evil.example"}, b"{}", "/api/config") == 403
+    assert go({"Content-Type": "text/plain"}, b"{}", "/api/config") == 403
+    assert go({**J, "Origin": f"http://127.0.0.1:{port}"}, b"{}", "/api/config") == 200
+    assert go(J, b"[]", "/api/config") == 400
+    srv.shutdown(); srv.server_close()
+
+
+def test_shortcut_gets_the_app_id(tmp_path):
+    import subprocess
+
+    from rgbcenter import taskbar
+    lnk = tmp_path / "x.lnk"
+    subprocess.run(["powershell", "-NoProfile", "-Command",
+                    f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}');$s.TargetPath='C:\\Windows\\notepad.exe';$s.Save()"], check=True)
+    taskbar.brand_shortcut(lnk)
+    assert taskbar.APP_ID.encode("utf-16-le") in lnk.read_bytes()
+    with pytest.raises(OSError):
+        taskbar.brand_shortcut(tmp_path / "missing.lnk")
+
+
+def frames(name, cols, seconds=60, u=.1, fps=40, **ctx):
+    c = [tuple(int(x[i:i + 2], 16) / 255 for i in (1, 3, 5)) for x in cols]
+    return np.array([effects.render(name, np.array([u]), np.array([3.]), t, c, 1.0, ctx)[0].astype(int)
+                     for t in np.arange(0, seconds, 1 / fps)])
+
+
+@pytest.mark.parametrize("name", ["gradient", "cycle", "rainbow"])
+def test_no_dip_when_colours_change(name):
+    light = frames(name, ["#ff0000", "#0000ff"]).sum(1)
+    assert light.min() > 0.97 * light.max()
+
+
+def test_comet_changes_colour_only_as_the_head_passes():
+    f = frames("comet", ["#ff0000", "#0000ff"], fps=200)
+    lit = f.max(1) > 20
+    same_tail = lit[1:] & lit[:-1]
+    assert not (same_tail & (f[1:].argmax(1) != f[:-1].argmax(1))).any()
+    assert {0, 2} == set(f[lit].argmax(1))
+
+
+def test_looks_cross_fade(tmp_path):
+    e = make(tmp_path); a = config.clean({"scene": {"effect": "static", "colors": ["#ff0000"]}, "brightness": 100})
+    b = config.clean({"scene": {"effect": "static", "colors": ["#0000ff"]}, "brightness": 100})
+    assert tuple(e._header_frames(a)["JARGB1"][0]) == (255, 0, 0)
+    assert tuple(e._header_frames(b)["JARGB1"][0])[0] > 200      # starts from the old look
+    time.sleep(engine.FADE / 2); r, _, bl = e._header_frames(b)["JARGB1"][0]; assert 60 < r < 200 and 60 < bl < 200
+    time.sleep(engine.FADE / 2 + .05); assert tuple(e._header_frames(b)["JARGB1"][0]) == (0, 0, 255)
+
+
+def test_gpu_temperature_bands(tmp_path):
+    e = make(tmp_path); e.cfg = config.clean({"scene": {"effect": "temperature"}, "brightness": 100})
+    def at(now, temp): e.ctx["gpu_temp"] = temp; e._gpu_due = 0; e._track_band(now); return e._gpu_due
+    assert at(1000, 40); cool = e.gpu_settings(e.cfg)["c1"]; assert cool != (255, 255, 255)
+    assert not at(1010, 70) and not at(1040, 40) and not at(1050, 70) and not at(1090, 70)     # short spikes are ignored
+    assert at(1121, 70) and e.gpu_settings(e.cfg)["c1"] != cool
+    e._advance(1, e.cfg); before = e.ctx["temp"]; e.ctx["gpu_temp"] = None; e._advance(1, e.cfg); assert e.ctx["temp"] == before
+
+
+def test_gpu_pace(tmp_path):
+    e = make(tmp_path); c = config.clean({"scene": {"effect": "cycle", "speed": 40}, "gpu": {"pace": 20}})
+    assert e.gpu_settings(c)["speed"] == 80
+
+
+@pytest.mark.parametrize("other", ["#ff0000", "#0000ff", "#00ff00"])
+def test_white_does_not_flash_between_colours(other):
+    light = frames("gradient", ["#ffffff", other]).sum(1)
+    assert light.max() < 1.25 * light.min()
+    assert frames("static", ["#ffffff"], seconds=1).min() == 255        # solid white keeps full power
+
+
+def test_gpu_white_is_levelled_only_when_alternating(tmp_path):
+    e = make(tmp_path); g = lambda **s: e.gpu_settings(config.clean({"scene": s}))["c1"]
+    assert g(effect="gradient", colors=["#ffffff", "#a21111"])[0] < 170
+    assert g(effect="static", colors=["#ffffff"]) == (255, 255, 255)
+
+
+def test_gpu_stays_steady_on_a_one_colour_gradient(tmp_path):
+    e = make(tmp_path); g = lambda cols: e.gpu_settings(config.clean({"scene": {"effect": "gradient", "colors": cols}}))
+    assert g(["#fff1dc"])["mode"] == "static" and g(["#fff1dc", "#a21111"])["mode"] == "glide"
+
+
+def test_gpu_bus_clash_is_retried():
+    g = zotac.ZotacGpu(); g.gpu = 1; replies = [-1, -1, 0]
+    assert g._xfer(lambda *a: replies.pop(0), 0x22, bytes([5])) == bytes([5]) and not replies
+    with pytest.raises(OSError):
+        g._xfer(lambda *a: -1, 0x22, bytes([5]))
+
+
+def synced(tmp_path):
+    e = make(tmp_path); e.gpu.shown_at = 100.0
+    e.cfg = config.clean({"scene": {"effect": "cycle", "speed": 40}})
+    return e
+
+
+def test_taps_lock_everything_to_the_card(tmp_path):
+    e = synced(tmp_path)                                    # the card is red at 103, 115, 127...
+    assert e.tap(now=103.1)["period"] is None and e._card_hue(e.cfg, 104) is None
+    for t in (114.9, 127.1, 150.9, 163.0):                  # 139 was missed
+        s = e.tap(now=t)
+    assert abs(s["period"] - 12) < 0.1 and s["taps"] == 5
+    for t, hue in ((223.0, 0), (226.0, .25), (229.0, .5)):
+        assert abs((e._card_hue(e.cfg, t) - hue + .5) % 1 - .5) < 0.03
+    e.tap("reverse"); assert abs((e._card_hue(e.cfg, 226.0) + .25 + .5) % 1 - .5) < 0.03
+    # A window holding older settings must not wipe it; it survives a save, and only fits this speed.
+    raw = {"scene": {"effect": "cycle", "speed": 40}}
+    e.update(raw); assert e.sync_status()["period"]
+    assert config.clean(json.loads(json.dumps(e.cfg)))["gpu"]["sync"] == e.cfg["gpu"]["sync"]
+    e.update({"scene": {"effect": "cycle", "speed": 41}}); assert e.sync_status()["period"] is None
+    e.update(raw); assert e.tap("reset")["period"] is None
+
+
+def test_one_tap_realigns_a_known_rhythm(tmp_path):
+    e = synced(tmp_path); e.tap(now=103); e.tap(now=115)
+    e.gpu.shown_at = 500.0
+    s = e.tap(now=507)
+    assert s == {"taps": 1, "period": 12.0, "reverse": False} and abs(e._card_hue(e.cfg, 519) % 1) < 1e-6
+
+
+def test_tap_needs_a_colour_cycle(tmp_path):
+    e = synced(tmp_path); e.cfg = config.clean({"scene": {"effect": "comet"}})
+    with pytest.raises(ValueError):
+        e.tap()
+
+
+def test_gpu_restart_only_touches_the_look_on_show():
+    g = FakeCard(); g.set_look(**LOOK); first, g.log = g.shown_at, []
+    assert first and not g.set_look(**LOOK) and g.shown_at == first
+    assert g.set_look(**LOOK, restart=True) and [r for r, _ in g.log].count(0x17) == 1 and g.shown_at >= first
+
+
+def test_stop_effects_holds_everything_steady_and_keeps_the_looks(tmp_path):
+    e = make(tmp_path)
+    raw = json.loads(json.dumps(config.DEFAULT)); raw["still"] = True; raw["brightness"] = 100
+    raw["scene"] = {"effect": "comet", "colors": ["#00ff00", "#ff0000"]}
+    raw["headers"]["JAF"][0]["scene"] = {"effect": "cycle", "colors": ["#0000ff"]}
+    raw["headers"]["JRGB1"][0]["scene"] = {"effect": "static", "colors": ["#000000"]}      # this part is off
+    raw["gpu"]["mode"] = "prism"; raw["gpu"]["color"] = "#123456"
+    e.update(raw); seen = []
+    for t in (0, .5, 1.7):
+        e._phase = {"main": t, "jaf": t}; e._looks = {}; seen.append(e._header_frames(e.live))
+    for f in seen:
+        assert (f["JARGB1"][:120] == (0, 255, 0)).all() and (f["JAF"][:120] == (0, 0, 255)).all() and not f["JRGB1"].any()
+    assert e.gpu_settings(e.live)["mode"] == "static" and e.gpu_settings(e.live)["c1"] == (0x12, 0x34, 0x56)
+    assert e.cfg["scene"]["effect"] == "comet" and e.cfg["gpu"]["mode"] == "prism"         # what gets saved
+    e.update({**e.cfg, "still": False}); assert e.live["scene"]["effect"] == "comet" and e._gpu_due
+
+
+def test_temperature_can_follow_the_cpu(tmp_path):
+    e = make(tmp_path); e.ctx.update(gpu_temp=35, cpu_temp=105)
+    show = lambda src: e._part(e.live, "x", config.clean_scene({"effect": "temperature", "source": src}), 3, 1, False, 0)[0]
+    e.update({"brightness": 100, "scene": {"effect": "temperature", "source": "gpu"}}); e._advance(1, e.live)
+    assert show("cpu")[0] == 255 and show("cpu")[2] == 0 and show("gpu")[2] > show("gpu")[0]
+    cool = e.gpu_settings(e.live)["c1"]
+    e.update({**e.cfg, "scene": {"effect": "temperature", "source": "cpu"}}); hot = e.gpu_settings(e.live)["c1"]
+    assert hot != cool and hot[0] > hot[2]
+    e2 = make(tmp_path); assert (e2._part(e2.live, "x", config.clean_scene({"effect": "temperature", "source": "cpu"}), 3, 1, False, 0) < 20).all()
+    assert config.clean_scene({"source": "nonsense"})["source"] == "gpu"
+
+
+def test_cpu_helper_replies():
+    import socket, threading
+    from rgbcenter.cputemp import CpuTemp
+    s = socket.create_server(("127.0.0.1", 0)); c = CpuTemp(s.getsockname()[1])
+    def serve():
+        for reply in (b"57\n", b"error: driver refused\n"):
+            k, _ = s.accept(); k.sendall(reply); k.close()
+        s.close()
+    t = threading.Thread(target=serve); t.start()
+    assert c.read() == 57 and c.error == ""
+    assert c.read() is None and c.error == "driver refused"
+    t.join(); assert c.read() is None and c.error == "not enabled"
+
+
+def test_overheat_alert_starts_and_ends_calmly(tmp_path):
+    e = make(tmp_path); e.update({"brightness": 20, "still": True, "scene": {"effect": "static", "colors": ["#0000ff"]}})
+    def at(now, cpu, gpu=40): e.ctx.update(cpu_temp=cpu, gpu_temp=gpu); e._gpu_due = 0; e._track_alert(now); return e.alert
+    assert not at(100, 97) and not at(102, 80) and not at(104, 97) and not at(108, 97)      # a short spike
+    assert at(110, 98)["source"] == "cpu" and e._gpu_due and e.alert["temp"] == 98
+    at(112, 99); assert not e._gpu_due                                                      # card written once, not per reading
+    peak = max(int(e._header_frames(e.live)["JARGB1"][0][0]) for _ in range(8) if not time.sleep(.2))
+    assert peak > 100 and not e._part(e.live, "x", None, 5, 1, False, 0)[:, 1:].any()       # red, even when dimmed
+    assert e.gpu_settings(e.live)["c1"] == (255, 0, 0)
+    assert at(114, 93) and at(130, 92) and at(132, 90) and at(136, 90)                      # not until 5 degrees cooler for 10 s
+    assert at(141, 90) is None and e._gpu_due and e.gpu_settings(e.live)["c1"] == (0, 0, 255)
+    assert e.cfg["scene"]["colors"] == ["#0000ff"]
+
+
+def test_overheat_alert_settings(tmp_path):
+    e = make(tmp_path)
+    def at(now, cpu, gpu): e.ctx.update(cpu_temp=cpu, gpu_temp=gpu); e._track_alert(now); return e.alert
+    at(0, None, 86); assert at(6, None, 86)["source"] == "gpu"                              # works without the CPU helper
+    e.update({**e.cfg, "on": False}); assert not e._part(e.live, "x", None, 5, 1, False, 0).any() and e.gpu_settings(e.live)["brightness"] == 0
+    e.update({**e.cfg, "alert": {"on": False}}); assert at(8, 104, 87) is None and at(20, 104, 87) is None
+    assert config.clean({"alert": {"cpu": 300, "gpu": 5}})["alert"] == {"on": True, "cpu": 105, "gpu": 60}
+    e.test_alert(); assert e.alert["test"]; e._track_alert(e._test_until + 1); assert e.alert is None
+
+
+def halves(left, right):
+    img = np.zeros((20, 48, 3)); img[:, :24] = left; img[:, 24:] = right
+    return img
+
+
+def test_screen_colours_follow_the_picture():
+    from rgbcenter.screen import columns
+    c = columns(halves((1, 0, 0), (0, 0, 1)))
+    assert c[0].argmax() == 0 and c[-1].argmax() == 2 and c.shape == (12, 3)
+    grey = np.full((20, 48, 3), .3); grey[:4] = (0, 1, 0)           # a little green on a grey page still reads as green
+    assert (columns(grey).argmax(1) == 1).all() and columns(grey)[0][1] > 3 * columns(grey)[0][0]
+    assert columns(np.ones((20, 48, 3))).sum(1).max() <= 1.2001      # a white page is not a floodlight
+    assert not columns(np.zeros((20, 48, 3))).any()
+    u = np.linspace(0, 1, 60, endpoint=False)
+    ring = effects.render("screen", u, u, 0, [], 1, {"screen": c})
+    assert ring[0].argmax() == 0 and ring[30].argmax() == 2 and abs(ring[0].astype(int) - ring[-1]).max() < 40    # joins up
+    one = effects.render("screen", u, u, 0, [], 1, {"screen": c, "spread": False}); assert (one == one[0]).all()
+
+
+class FakeScreen:
+    def __init__(self): self.display, self.opened, self.fail = None, [], False
+    def displays(self): return ["3440 x 1440", "1440 x 2560"]
+    def open(self, d): self.display = d; self.opened.append(d)
+    def close(self): self.display = None
+    def grab(self, *a):
+        if self.fail: raise OSError("locked")
+        time.sleep(.01); return halves((0, 1, 0), (0, 1, 0))
+
+
+def test_screen_is_only_read_while_it_is_used(tmp_path):
+    import threading
+    e = make(tmp_path); e.screen = s = FakeScreen(); t = threading.Thread(target=e._screen_loop); t.start()
+    try:
+        time.sleep(.3); assert s.opened == []
+        e.update({"brightness": 100, "scene": {"effect": "screen", "colors": ["#0000ff"], "display": 1}}); time.sleep(.5)
+        e._advance(.02, e.live); assert s.opened == [1] and e._header_frames(e.live)["JARGB1"][3].argmax() == 1
+        n = len(e.gpu.calls); assert e.gpu_settings(e.live) ["mode"] == "static" and e.gpu_settings(e.live)["c1"] == (0, 0, 255)
+        s.fail = True; time.sleep(.3); assert e.status()["screen_error"] == "locked" and e._seen is not None and len(e.gpu.calls) == n
+        s.fail = False; time.sleep(1.1); assert e.status()["screen_error"] == ""
+        e.update({**e.cfg, "still": True}); time.sleep(.5); assert s.display is None
+        e.update({**e.cfg, "still": False, "on": False}); time.sleep(.4); assert s.display is None
+    finally:
+        e.stop_evt.set(); t.join(3)
+    assert not t.is_alive()
