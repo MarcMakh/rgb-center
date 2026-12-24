@@ -32,7 +32,8 @@ Settings are at the bottom of Setup. Lights pulse red after 5 seconds at or abov
 Each real alert is written to `data/rgbcenter.log`.
 
 ## Match the screen
-`rgbcenter/screen.py` reads a tiny thumbnail through Desktop Duplication, only while a look uses it. Nothing is stored.
+`rgbcenter/screen.py` reads a tiny thumbnail of the chosen monitor through Desktop Duplication, only while a look uses it. Nothing is stored.
+It handles normal and HDR monitors.
 
 ## Licence
 GPL-2.0-or-later, see [LICENSE](LICENSE): the MSI and Zotac protocols are derived from [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB).

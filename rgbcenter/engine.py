@@ -505,6 +505,7 @@ class Engine:
                 continue
             try:
                 if self.screen.display != s["display"]:
+                    self.displays = self.screen.displays()      # one may have been plugged in since
                     self.screen.open(s["display"])
                 img = self.screen.grab()
                 if img is not None:

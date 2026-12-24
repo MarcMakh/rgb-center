@@ -434,6 +434,23 @@ def test_screen_colours_follow_the_picture():
     one = effects.render("screen", u, u, 0, [], 1, {"screen": c, "spread": False}); assert (one == one[0]).all()
 
 
+def test_empty_first_picture_is_skipped(monkeypatch):
+    """An HDR screen starts with an empty placeholder in another format; locking on to it left the lights dark."""
+    from rgbcenter import screen as S
+    calls = []
+    monkeypatch.setattr(S, "_call", lambda obj, i, *a, **k: calls.append(i) or 0)     # a frame, but present stays 0
+    monkeypatch.setattr(S.Screen, "_prepare", lambda *a: pytest.fail("read the placeholder"))
+    s = S.Screen(); s.dup = object()
+    assert s.grab() is None and s.mips is None and calls[-1] == 14      # and it was handed back
+
+
+def test_hdr_light_becomes_a_normal_picture():
+    from rgbcenter.screen import hdr_to_picture
+    px = np.array([[[3, 3, 3], [12, 3, 0], [.75, 0, -.2], [np.nan, 0, np.inf]]], np.float16)      # white is 3 on this screen
+    got = hdr_to_picture(px, 3.0)[0]
+    assert np.allclose(got[0], 1) and np.allclose(got[1], (1, .5, 0)) and np.allclose(got[2], (.5, 0, 0)) and not got[3].any()
+
+
 class FakeScreen:
     def __init__(self): self.display, self.opened, self.fail = None, [], False
     def displays(self): return ["3440 x 1440", "1440 x 2560"]

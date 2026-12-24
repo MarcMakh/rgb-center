@@ -103,7 +103,7 @@ Temperature and Match the screen.
 | Stop effects | Holds every light on one steady colour, then brings the effects back |
 | Turn lights off | Everything goes dark and the last look is remembered |
 | Temperature | Follows the graphics card (35 to 80°C) or the CPU (40 to 105°C), from blue to red |
-| Match the screen | The graphics card shrinks the picture first, so each look takes about 0.6 ms. It is read only while in use and never saved |
+| Match the screen | The lights follow whichever monitor you pick, including HDR ones. The graphics card shrinks the picture first, so it costs about 2% of one CPU core. It is read only while in use and never saved |
 | Overheat alert | Pulses red when the CPU stays at 95°C or the graphics card at 84°C for 5 seconds. Both can be changed |
 | Match the card's timing | On Colour cycle, tapping when the card turns red makes the other lights follow the card |
 | Saved looks | Name a look and bring it back with one click |
@@ -139,6 +139,8 @@ Settings and logs are kept in `data`, which is not part of this repository.
 | Flashes on white | White uses all three LED colours at once, so it far outshone the colour beside it | Limit white when it alternates with other colours |
 | Plain white pulsed on the card | The card was told to fade between white and black | Send a steady colour when there is only one |
 | Graphics card changed late | A delay meant for sliders also applied to single clicks | The first change goes straight out |
+| Match the screen went dark on the HDR monitor | Windows can hand over an empty placeholder first, and the app locked on to its format | Skip empty pictures |
+| Colours looked pale on the HDR monitor | Windows' conversion to normal colour came out about twice as bright | Read the HDR picture itself and scale it by the monitor's own white level |
 | Taskbar pin showed Python | The window shared Python's identity | The window has its own app ID and relaunch command |
 
 **The most useful lesson:** test one thing at a time and check by eye. The fan flicker looked like a software
@@ -165,7 +167,7 @@ Run the tests with:
 .venv\Scripts\python -m pytest tests
 ```
 
-There are 72 tests. They use stand-ins for the hardware, so they never touch the real lights.
+There are 74 tests. They use stand-ins for the hardware, so they never touch the real lights.
 
 The scripts in `tools` were used to answer one question each on the real hardware, such as
 `identify.py` (which header is which), `signal_test.py` (is a flicker the signal or the wiring?) and
