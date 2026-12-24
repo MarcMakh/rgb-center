@@ -16,7 +16,6 @@ Setup > Stop ends the engine. Tests: `.venv\Scripts\python -m pytest tests`.
 - `tools/identify.py`: header 1 red, 2 green, 3 blue, JAF yellow, 12V magenta. Stop the engine first.
 - `tools/signal_test.py`: loops four signal methods; if one device flickers in all four, suspect its hub or cable. Stop the engine first.
 - Do not run MSI Center / Mystic Light alongside it: both would drive the same chip.
-- The MSI and Zotac protocols are derived from OpenRGB (GPL-2.0-or-later); keep that licence if this is ever published.
 - `tools/gpu_live_test.py`: shows the card ignores colours that are not saved, so it cannot be streamed to safely.
 - `tools/gpu_delay_test.py`: shows whether the card lights up together with the rest (2026-12-23: it does, no delay of its own). Stop the engine first.
 - `tools/make_icon.py`: redraws `rgb-fan.ico` (needs Pillow, which the app itself does not).
@@ -34,3 +33,10 @@ Each real alert is written to `data/rgbcenter.log`.
 
 ## Match the screen
 `rgbcenter/screen.py` reads a tiny thumbnail through Desktop Duplication, only while a look uses it. Nothing is stored.
+
+## Licence
+GPL-2.0-or-later, see [LICENSE](LICENSE): the MSI and Zotac protocols are derived from [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB).
+`tools/IntelMSR.bin` is a separate, unmodified module from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules) under
+[LGPL-2.1](tools/IntelMSR.LICENSE.txt).
+
+This was written for one specific PC and comes with no warranty. Read [BUILD.md](BUILD.md) before running it on other hardware.

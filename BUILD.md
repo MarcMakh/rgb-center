@@ -182,7 +182,7 @@ The scripts in `tools` were used to answer one question each on the real hardwar
 ## Credits and licences
 
 - The motherboard and graphics card protocols are derived from
-  [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB), licensed GPL-2.0-or-later. Anything published
-  from this code has to respect that licence.
+  [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB), licensed GPL-2.0-or-later. RGB Center uses the same
+  licence: see [LICENSE](LICENSE).
 - `tools/IntelMSR.bin` is an unmodified module from [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules), taken
-  from the copy that ships with LibreHardwareMonitor. It is licensed LGPL-2.1.
+  from the copy that ships with LibreHardwareMonitor. It is licensed [LGPL-2.1](tools/IntelMSR.LICENSE.txt).
