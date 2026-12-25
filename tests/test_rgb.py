@@ -113,7 +113,7 @@ def test_coords():
 
 @pytest.mark.parametrize("flow", ["all", "each"])
 @pytest.mark.parametrize("leds,units", [(240, 1), (130, 9), (16, 1)])
-@pytest.mark.parametrize("effect", ["gradient", "rainbow", "comet"])
+@pytest.mark.parametrize("effect", ["gradient", "rainbow", "comet", "comet_rainbow"])
 def test_pattern_visible_on_one_fan(tmp_path, flow, leds, units, effect):
     """16 real LEDs must show a pattern even when Setup has the wrong count."""
     e = make(tmp_path); c = config.clean({"scene": {"effect": effect, "colors": ["#00e5a8", "#a020f0"], "flow": flow}, "brightness": 100})
@@ -256,6 +256,15 @@ def test_comet_changes_colour_only_as_the_head_passes():
     same_tail = lit[1:] & lit[:-1]
     assert not (same_tail & (f[1:].argmax(1) != f[:-1].argmax(1))).any()
     assert {0, 2} == set(f[lit].argmax(1))
+
+
+def test_rainbow_comet_has_a_bright_head_and_a_rainbow_tail():
+    u = np.arange(90) / 90
+    f = effects.render("comet_rainbow", u, np.arange(90), 1.0, [], 1).astype(int); light = f.sum(1)
+    head = light.argmax(); tail = np.roll(f, -head - 1, 0)[::-1]            # from the head backwards
+    lit = tail[tail.sum(1) > 20]
+    assert {0, 1, 2} == set(lit.argmax(1)) and len(lit) > 55                # every colour shows before it fades
+    assert (np.diff(tail.sum(1)) <= 4).all() and tail[-5:].sum() == 0       # only ever fades, then a dark gap
 
 
 def test_looks_cross_fade(tmp_path):

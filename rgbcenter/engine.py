@@ -22,10 +22,10 @@ ALERT_HOLD, ALERT_CLEAR, ALERT_DROP = 5, 10, 5   # s too hot to start, s cooler 
 ALERT_PULSE = 1.4           # seconds per pulse: a slow swell, never a strobe
 # Closest effect each device can run by itself.
 GPU_MAP = {"static": "static", "gradient": "glide", "rainbow": "prism", "cycle": "fade", "breathing": "breathe",
-           "comet": "beacon", "twinkle": "bokeh", "fire": "static", "temperature": "static",
+           "comet": "beacon", "comet_rainbow": "prism", "twinkle": "bokeh", "fire": "static", "temperature": "static",
            "screen": "static"}
 MSI_MAP = {"static": "static", "gradient": "wave", "rainbow": "wave", "cycle": "wave", "breathing": "breathing",
-           "comet": "meteor", "twinkle": "lightning", "fire": "fire", "temperature": "static",
+           "comet": "meteor", "comet_rainbow": "wave", "twinkle": "lightning", "fire": "fire", "temperature": "static",
            "screen": "static"}
 
 

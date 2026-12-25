@@ -91,6 +91,14 @@ def comet(u, idx, t, cols, ctx):
     return tail[:, None] * c
 
 
+def comet_rainbow(u, idx, t, cols, ctx):
+    pos = t * 0.65
+    d = (pos - u) % 1.0
+    # Long enough for the whole rainbow to show before it fades; the head drifts through the colours too.
+    tail = np.clip(1 - d / 0.85, 0, 1) ** 0.9
+    return tail[:, None] * even(hsv(t * 0.05 + d * 1.4))
+
+
 def twinkle(u, idx, t, cols, ctx):
     n = _noise(idx, t * 1.6 + idx * 0.37)
     c = np.asarray(cols, float)[idx.astype(int) % len(cols)]
@@ -137,6 +145,7 @@ EFFECTS = {
     "cycle": (cycle, "Colour cycle", False, 0, True),
     "breathing": (breathing, "Breathing", True, 6, True),
     "comet": (comet, "Comet", True, 6, True),
+    "comet_rainbow": (comet_rainbow, "Rainbow comet", False, 0, True),
     "twinkle": (twinkle, "Twinkle", True, 6, True),
     "fire": (fire, "Fire", False, 0, True),
     "temperature": (temperature, "Temperature", False, 0, True),

@@ -94,7 +94,7 @@ driver. It takes no commands and only reads the sensor when asked.
 
 ## Effects and features
 
-**Effects:** Solid, Gradient flow, Rainbow wave, Colour cycle, Breathing, Comet, Twinkle, Fire,
+**Effects:** Solid, Gradient flow, Rainbow wave, Colour cycle, Breathing, Comet, Rainbow comet, Twinkle, Fire,
 Temperature and Match the screen.
 
 | Feature | How it works |
@@ -167,7 +167,7 @@ Run the tests with:
 .venv\Scripts\python -m pytest tests
 ```
 
-There are 74 tests. They use stand-ins for the hardware, so they never touch the real lights.
+There are 82 tests. They use stand-ins for the hardware, so they never touch the real lights.
 
 The scripts in `tools` were used to answer one question each on the real hardware, such as
 `identify.py` (which header is which), `signal_test.py` (is a flicker the signal or the wiring?) and
