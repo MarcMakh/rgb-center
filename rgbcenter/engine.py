@@ -14,7 +14,7 @@ from .keyboard import COLS, ROWS
 from .msi import HEADERS
 
 log = logging.getLogger("rgbcenter")
-FPS, RAM_FPS, KEY_FPS = 40, 12, 25
+FPS, RAM_FPS, KEY_FPS, MOUSE_FPS = 40, 12, 25, 20
 FADE = 0.2                  # seconds to cross from one look to the next
 TEMP_BANDS = {"gpu": (50, 65), "cpu": (65, 95)}
 # the card saves every change, so it only gets cool / warm / hot
@@ -153,7 +153,7 @@ class CpuLoad:
 
 
 class Engine:
-    def __init__(self, path, msi, gpu, ram, temp=None, cpu=None, screen=None, keyboard=None):
+    def __init__(self, path, msi, gpu, ram, temp=None, cpu=None, screen=None, keyboard=None, mouse=None):
         self.path, self.msi, self.gpu, self.ram = path, msi, gpu, ram
         self.cfg = cfgmod.load(path)
         self.lock = threading.RLock()
@@ -161,9 +161,9 @@ class Engine:
         self.wake = threading.Event()
         self.identify = None                    # {"header", "part", "until"}
         self.frames: dict[str, np.ndarray] = {}
-        self.errors = {"msi": "", "gpu": "", "ram": "", "keyboard": ""}
+        self.errors = {"msi": "", "gpu": "", "ram": "", "keyboard": "", "mouse": ""}
         self.temp = temp or GpuTemp()
-        self.cpu, self.screen, self.keyboard = cpu, screen, keyboard
+        self.cpu, self.screen, self.keyboard, self.mouse = cpu, screen, keyboard, mouse
         self._seen = self._shown = None         # screen colours: latest, and smoothed
         self.displays, self.errors["screen"] = [], ""
         self.cpu_load = CpuLoad()
@@ -195,10 +195,15 @@ class Engine:
     # -- control ----------------------------------------------------------
     def start(self):
         for f in (self._msi_loop, self._ram_loop, self._slow_loop) + ((self._cpu_loop,) if self.cpu else ()) + (
-                (self._screen_loop,) if self.screen else ()) + ((self._key_loop,) if self.keyboard else ()):
+                (self._screen_loop,) if self.screen else ()):
             t = threading.Thread(target=f, daemon=True, name=f.__name__)
             t.start()
             self.threads.append(t)
+        for key, dev, frame, fps in (("keyboard", self.keyboard, self._keys, KEY_FPS), ("mouse", self.mouse, self._mouse, MOUSE_FPS)):
+            if dev:
+                t = threading.Thread(target=self._gear_loop, args=(key, dev, frame, fps), daemon=True, name=key)
+                t.start()
+                self.threads.append(t)
 
     def update(self, raw):
         new = cfgmod.clean(raw)
@@ -314,8 +319,9 @@ class Engine:
         except (OSError, ValueError) as e:
             log.warning("hand-over failed: %s", e)
         self.ram.close()
-        if self.keyboard:
-            self.keyboard.close()
+        for dev in (self.keyboard, self.mouse):
+            if dev:
+                dev.close()
 
     def _hand_over(self):
         c = self.live
@@ -372,6 +378,12 @@ class Engine:
         u, ctx = keys(s or c["scene"])
         f = self._draw(c, "keyboard" if s else "main", s or c["scene"], u, np.arange(len(u), dtype=float), ctx)
         return f if self.alert else lift(f, c["brightness"], c["keyboard"]["boost"])
+
+    def _mouse(self, c):
+        """Two lights so close together that they act as one spot."""
+        s = c["mouse"]["scene"]
+        return self._draw(c, "mouse" if s else "main", s or c["scene"], np.array([0.0, 0.1]), np.arange(2.0), {
+            "ring": True, "fan": False, "unit": np.zeros(2, int), "count": 1, "spot": np.zeros(2), "spread": False})
 
     def _draw(self, c, clock, s, u, idx, where):
         """One frame for one part. where: what the effect needs to know about its shape."""
@@ -513,47 +525,49 @@ class Engine:
                 self.ram.close()
             self.stop_evt.wait(1 / RAM_FPS)
 
-    def _key_loop(self):
-        kb, sent, last, beat, refresh = self.keyboard, None, time.monotonic(), 0.0, 0.0
+    def _gear_loop(self, key, dev, frame, fps):
+        """Keyboard or mouse: follows live, and is handed back to its own software when switched off."""
+        sent, last, beat, refresh = None, time.monotonic(), 0.0, 0.0
         while not self.stop_evt.is_set():
             now = time.monotonic()
             dt, last = min(now - last, 0.25), now
             c = self.live
-            s = c["keyboard"]["scene"]
+            s = c[key]["scene"]
             if s:
-                self._phase["keyboard"] = self._phase.get("keyboard", 0.0) + dt * 0.25 * 12 ** (s["speed"] / 100)
-            if not c["keyboard"]["on"]:         # Synapse has it back
-                if kb.connected:
-                    kb.close()
-                self.frames.pop("keyboard", None)
-                self.errors["keyboard"] = ""
+                self._phase[key] = self._phase.get(key, 0.0) + dt * 0.25 * 12 ** (s["speed"] / 100)
+            if not c[key]["on"]:
+                if dev.connected:
+                    dev.close()
+                self.frames.pop(key, None)
+                self.errors[key] = ""
                 self.stop_evt.wait(0.3)
                 continue
             try:
-                if not kb.connected:
-                    kb.open()
-                    self.errors["keyboard"], sent, beat = "", None, 0.0
-                    self.stop_evt.wait(1)       # it ignores colours at first
+                if not dev.connected:
+                    dev.open()
+                    self.errors[key], sent, beat = "", None, 0.0
+                    self.stop_evt.wait(dev.warmup)
                     continue
                 if now >= beat:
                     beat = now + 1
-                    kb.beat()
-                f = self._fade("keyboard", self._keys(c), c, s)
-                self.frames["keyboard"] = f
+                    if dev.beat():
+                        sent = None
+                f = self._fade(key, frame(c), c, s)
+                self.frames[key] = f
                 b = f.tobytes()
                 if sent != b or now >= refresh:
-                    refresh = now + 2           # again now and then, in case a game took over for a while
-                    kb.send(f.tolist())
+                    refresh = now + 2           # again now and then, in case something took over for a while
+                    dev.send(f.tolist())
                     sent = b
-            except OSError as e:
-                if self.errors["keyboard"] != str(e):
-                    log.info("keyboard: %s", e)
-                self.errors["keyboard"] = str(e) or "connection lost"
-                kb.close()
-                self.frames.pop("keyboard", None)
+            except (OSError, ValueError) as e:
+                if self.errors[key] != str(e):
+                    log.info("%s: %s", key, e)
+                self.errors[key] = str(e) or "connection lost"
+                dev.close()
+                self.frames.pop(key, None)
                 self.stop_evt.wait(5)
                 continue
-            self.stop_evt.wait(max(0.001, 1 / KEY_FPS - (time.monotonic() - now)))
+            self.stop_evt.wait(max(0.001, 1 / fps - (time.monotonic() - now)))
 
     def gpu_settings(self, c):
         g, s = c["gpu"], c["scene"]
@@ -639,7 +653,7 @@ class Engine:
         """The first look that needs the screen, or None: nothing is captured otherwise."""
         if not c["on"]:
             return None
-        looks = [c["scene"], c["ram"]["scene"], c["keyboard"]["scene"]] + [p["scene"] for ps in c["headers"].values() for p in ps]
+        looks = [c["scene"], c["ram"]["scene"], c["keyboard"]["scene"], c["mouse"]["scene"]] + [p["scene"] for ps in c["headers"].values() for p in ps]
         return next((s for s in looks if s and s["effect"] == "screen"), None)
 
     def _screen_loop(self):
@@ -741,8 +755,8 @@ class Engine:
         return {"msi": {"ok": self.msi.connected, "error": self.errors["msi"], "fps": round(self.fps)},
                 "gpu": {"ok": self.gpu.connected, "error": self.errors["gpu"], "version": self.gpu.version},
                 "ram": {"ok": self.ram.connected, "error": self.errors["ram"], "leds": self.ram.leds()},
-                "keyboard": {"ok": bool(self.keyboard and self.keyboard.connected), "error": self.errors["keyboard"],
-                             "name": self.keyboard.name if self.keyboard else ""},
+                **{k: {"ok": bool(d and d.connected), "error": self.errors[k], "name": d.name if d else ""}
+                   for k, d in (("keyboard", self.keyboard), ("mouse", self.mouse))},
                 "gpu_temp": self.ctx["gpu_temp"], "cpu_temp": self.ctx["cpu_temp"],
                 "cpu_error": self.cpu.error if self.cpu else "", "sync": self.sync_status(), "identify": self.identify,
                 "alert": self.alert, "cpu_load": self.ctx["cpu_load"], "gpu_load": self.ctx["gpu_load"],

@@ -338,7 +338,7 @@ def test_rainbow_switch(tmp_path):
 
 
 class Keys:
-    name = "Test Keyboard"
+    name, warmup = "Test Keyboard", 1
     def __init__(self): self.connected, self.sent, self.beats, self.closed, self.fail = False, [], 0, 0, False
     def open(self): self.connected = True
     def beat(self): self.beats += 1
@@ -383,7 +383,7 @@ def test_key_brightness_lifts_only_the_dimmer_keys():
 def test_keyboard_follows_and_is_handed_back(tmp_path):
     k = Keys(); e = engine.Engine(tmp_path / "config.json", Board(), Gpu(), NoRam(), Temp(), keyboard=k)
     e.update({"brightness": 100, "scene": {"effect": "static", "colors": ["#ff0000"]}})
-    t = __import__("threading").Thread(target=e._key_loop); t.start(); time.sleep(1.5)
+    t = __import__("threading").Thread(target=e._gear_loop, args=("keyboard", k, e._keys, 25)); t.start(); time.sleep(1.5)
     assert len(k.sent[-1]) == 132 and k.sent[-1][0] == [255, 0, 0] and len(k.sent) < 4 and k.beats      # still picture: hardly any traffic
     e.update({**e.cfg, "keyboard": {"scene": {"effect": "static", "colors": ["#0000ff"]}}}); time.sleep(.5)
     assert k.sent[-1][0] == [0, 0, 255] and e.snapshot()["keyboard"].startswith("0000ff")
@@ -393,6 +393,55 @@ def test_keyboard_follows_and_is_handed_back(tmp_path):
     k.fail = True; time.sleep(2.2)
     assert e.status()["keyboard"] == {"ok": False, "error": "gone", "name": "Test Keyboard"}
     e.stop_evt.set(); t.join(6); assert not t.is_alive()
+
+
+class FakeMouse:
+    """Answers like the G502 HERO, with G HUB's own traffic mixed in."""
+    def __init__(self): self.control, self.effect, self.out, self.sets, self.gone, self.closed = [1, 0], {}, [], [], False, False
+    def write(self, m):
+        if self.gone: return -1
+        assert len(m) == 20 and m[:2] == b"\x11\xff"
+        f, fn, d = m[2], m[3] & 0xF0, list(m[4:]); r = [0] * 16
+        if f == 0: r[0] = 2 if (d[0], d[1]) == (0x80, 0x70) else 0
+        elif fn == 0x00: r[0] = 2
+        elif fn == 0x70: r[:2] = self.control
+        elif fn == 0x80: self.control = d[:2]
+        elif fn == 0x30: self.effect[d[0]] = d[:6]; self.sets.append(d)
+        elif fn == 0xE0: r[:6] = self.effect.get(d[0], [d[0], 1, 0, 95, 168, 2])
+        self.out += [bytes([0x11, 0xFF, f, fn | 1]) + bytes(16), bytes([0x11, 0xFF, f, m[3]]) + bytes(r)]
+        return 20
+    def read(self, n, ms): return list(self.out.pop(0)) if self.out else []
+    def close(self): self.closed = True
+
+
+def test_mouse_is_never_saved_to_and_is_handed_back():
+    from rgbcenter.mouse import Mouse
+    raw = FakeMouse(); m = Mouse(lambda: ("path", "Test Mouse"), lambda p: raw)
+    m.open(); assert m.connected and m.name == "Test Mouse" and raw.control == [1, 1]
+    m.send([(255, 0, 0), (0, 255, 0)])
+    assert raw.effect == {0: [0, 1, 255, 0, 0, 2], 1: [1, 1, 0, 255, 0, 2]}
+    assert not m.beat(); raw.control = [1, 0]                               # G HUB takes over: noticed and taken back
+    assert m.beat() and raw.control == [1, 1]
+    m.close()
+    assert raw.effect[0] == [0, 1, 0, 95, 168, 2] and raw.control == [1, 0] and raw.closed and not m.connected
+    assert all(d[12] == 0 for d in raw.sets)                                # every colour marked temporary
+    raw = FakeMouse(); m.open(); raw.gone = True
+    with pytest.raises(OSError, match="unplugged"):
+        m.beat()
+    m.close(); assert not m.connected
+    with pytest.raises(OSError, match="no supported mouse"):
+        Mouse(lambda: None).open()
+
+
+def test_mouse_shows_every_effect_as_one_spot(tmp_path):
+    e = make(tmp_path); e.ctx["load_gpu"] = 100; e._shown = np.zeros((24, 3)); e._shown[:, 2] = 1
+    for n in effects.EFFECTS:
+        f = e._mouse(config.clean({"brightness": 100, "scene": {"effect": n, "colors": ["#ff0000"]}}))
+        assert f.shape == (2, 3)
+        if n == "load": assert f[0].argmax() == 0 and f[0][1] < 5           # flat out: red
+        if n == "screen": assert f[0].tolist() == f[1].tolist() == [0, 0, 255]
+    c = config.clean({"still": True, "mouse": {"scene": {"effect": "comet", "colors": ["#00ff00"]}}})
+    assert config.stilled(c)["mouse"]["scene"]["effect"] == "static"
 
 
 def test_keyboard_talks_to_razers_service():

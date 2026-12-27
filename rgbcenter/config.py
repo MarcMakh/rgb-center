@@ -21,6 +21,7 @@ DEFAULT = {
                      "units": 1, "reverse": False, "scene": None}] for h in HEADERS},
     "ram": {"name": "RAM", "scene": None},
     "keyboard": {"name": "Keyboard", "on": True, "boost": 60, "scene": None},
+    "mouse": {"name": "Mouse", "on": True, "scene": None},
     "gpu": {"name": "Graphics card", "mode": "follow", "color": "#7c3aed", "speed": 50, "pace": 0, "sync": {}},
     "alert": {"on": True, "cpu": 95, "gpu": 84},     # limits: CPU 105, this card 88
     "saved": [],
@@ -102,6 +103,8 @@ def clean(raw):
     kb = raw.get("keyboard") if isinstance(raw.get("keyboard"), dict) else {}
     c["keyboard"] = {"name": _name(kb.get("name"), "Keyboard"), "on": bool(kb.get("on", True)),
                      "boost": _int(kb.get("boost"), 0, 100, 60), "scene": clean_scene(kb.get("scene"))}
+    mo = raw.get("mouse") if isinstance(raw.get("mouse"), dict) else {}
+    c["mouse"] = {"name": _name(mo.get("name"), "Mouse"), "on": bool(mo.get("on", True)), "scene": clean_scene(mo.get("scene"))}
     gpu = raw.get("gpu") if isinstance(raw.get("gpu"), dict) else {}
     c["gpu"] = {"name": _name(gpu.get("name"), "Graphics card"),
                 "mode": gpu.get("mode") if gpu.get("mode") in GPU_MODES or gpu.get("mode") == "off" else "follow",
@@ -128,7 +131,7 @@ def stilled(c):
         return {**s, "effect": "static", "colors": [col]}
     gpu = c["gpu"] if c["gpu"]["mode"] in ("follow", "off") else {**c["gpu"], "mode": "static"}
     return {**c, "scene": hold(c["scene"]), "ram": {**c["ram"], "scene": hold(c["ram"]["scene"])}, "gpu": gpu,
-            "keyboard": {**c["keyboard"], "scene": hold(c["keyboard"]["scene"])},
+            **{k: {**c[k], "scene": hold(c[k]["scene"])} for k in ("keyboard", "mouse")},
             "headers": {h: [{**p, "scene": hold(p["scene"])} for p in ps] for h, ps in c["headers"].items()}}
 
 

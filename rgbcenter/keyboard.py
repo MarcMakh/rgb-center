@@ -24,6 +24,8 @@ def find():
 
 
 class Keyboard:
+    warmup = 1      # seconds it ignores colours after connecting
+
     def __init__(self, host="localhost", port=54235, finder=find):
         self.host, self.port, self.finder = host, port, finder
         self.http, self.path, self.name = None, "", ""

@@ -63,6 +63,7 @@ Everything talks over `127.0.0.1`, so nothing is reachable from another computer
 | `rgbcenter/zotac.py` | Graphics card |
 | `rgbcenter/ram.py` | RAM, through OpenRGB |
 | `rgbcenter/keyboard.py` | Razer keyboard, through Razer's lighting service |
+| `rgbcenter/mouse.py` | Logitech G502 HERO mouse |
 | `rgbcenter/screen.py` | Reads screen colours for Match the screen |
 | `rgbcenter/cputemp.py`, `tools/cputemp.cs` | CPU temperature: the reader and its helper |
 | `rgbcenter/taskbar.py` | Gives the window its own taskbar icon |
@@ -94,6 +95,12 @@ A Razer keyboard is controlled through the lighting service that comes with Raze
 The engine sends a 6 by 22 grid of colours up to 25 times a second, and only when something changed. Nothing
 is saved: when RGB Center stops or lets go, the keyboard returns to its Synapse look. Key brightness lifts
 the in-between shades, because light looks dimmer through keycaps. Tested with a Cynosa Chroma.
+
+### Mouse
+A Logitech G502 HERO is controlled over its own USB channel, using the packet layout from OpenRGB. Every colour
+is marked temporary, so nothing is saved to the mouse, and G HUB gets the lights back when RGB Center stops or
+lets go. If G HUB takes over while the app runs, the engine notices within a second and carries on. Its two
+lights sit so close together that they act as one spot. Other Logitech mice are left alone until tested.
 
 ### CPU temperature
 This also needs administrator rights. A small helper reads the CPU's own sensor through the PawnIO
@@ -158,6 +165,8 @@ Settings and logs are kept in `data`, which is not part of this repository.
 | Graphics card changed late | A delay meant for sliders also applied to single clicks | The first change goes straight out |
 | Match the screen went dark on the HDR monitor | Windows can hand over an empty placeholder first, and the app locked on to its format | Skip empty pictures |
 | Colours looked pale on the HDR monitor | Windows' conversion to normal colour came out about twice as bright | Read the HDR picture itself and scale it by the monitor's own white level |
+| The mouse accepted colours but didn't show them | G HUB leaves the mouse in partial software control | Switch software control fully on, and hand it back on closing |
+| Mouse lights stopped answering through Windows Dynamic Lighting | Logitech's service behind it got stuck after one unexpected request | Talk to the mouse directly instead |
 | Taskbar pin showed Python | The window shared Python's identity | The window has its own app ID and relaunch command |
 
 **The most useful lesson:** test one thing at a time and check by eye. The fan flicker looked like a software
@@ -184,7 +193,7 @@ Run the tests with:
 .venv\Scripts\python -m pytest tests
 ```
 
-There are 147 tests. They use stand-ins for the hardware, so they never touch the real lights.
+There are 149 tests. They use stand-ins for the hardware, so they never touch the real lights.
 
 The scripts in `tools` were used to answer one question each on the real hardware, such as
 `identify.py` (which header is which), `signal_test.py` (is a flicker the signal or the wiring?) and

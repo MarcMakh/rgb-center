@@ -12,6 +12,7 @@ Setup > Stop ends the engine. Tests: `.venv\Scripts\python -m pytest tests`.
 | Graphics card (Zotac 5070 Ti, firmware N762A) | `rgbcenter/zotac.py`, NVAPI I2C `0x4B` | The card saves each change itself, so it is written only when settings change. It keeps separate idle and active looks; both must be set |
 | Corsair DDR5 | `rgbcenter/ram.py`, private OpenRGB server on 127.0.0.1:6743 | Needs admin: `tools/install_ram.ps1` adds the logon task "RGB Center RAM" (`-Remove` deletes it) |
 | Razer keyboard | `rgbcenter/keyboard.py`, Razer's lighting service on localhost:54235 | Live, nothing saved. Needs Razer Synapse running; the service only answers to the name `localhost`, not 127.0.0.1 |
+| Logitech G502 HERO | `rgbcenter/mouse.py`, HID++ 2.0 feature `0x8070` | Colours are marked temporary, never saved. Software control must be (1, 1) or the mouse ignores them. Do not use its Dynamic Lighting (HID LampArray) device: it hangs |
 
 - `data/config.json`: settings. `data/rgbcenter.log`: log. `data/factory_state.json`: lighting registers before the first write.
 - `tools/identify.py`: header 1 red, 2 green, 3 blue, JAF yellow, 12V magenta. Stop the engine first.
