@@ -136,6 +136,7 @@ def make_handler(engine, port, shutdown):
 def serve(port, data):
     from rgbcenter.cputemp import CpuTemp
     from rgbcenter.engine import Engine
+    from rgbcenter.keyboard import Keyboard
     from rgbcenter.msi import MsiBoard
     from rgbcenter.ram import Ram
     from rgbcenter.screen import Screen
@@ -143,7 +144,7 @@ def serve(port, data):
     data.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[RotatingFileHandler(data / "rgbcenter.log", maxBytes=300_000, backupCount=1)])
-    engine = Engine(data / "config.json", MsiBoard(), ZotacGpu(), Ram(), cpu=CpuTemp(), screen=Screen())
+    engine = Engine(data / "config.json", MsiBoard(), ZotacGpu(), Ram(), cpu=CpuTemp(), screen=Screen(), keyboard=Keyboard())
 
     class Server(ThreadingHTTPServer):
         daemon_threads = True

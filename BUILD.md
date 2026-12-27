@@ -62,6 +62,7 @@ Everything talks over `127.0.0.1`, so nothing is reachable from another computer
 | `rgbcenter/msi.py` | Motherboard headers |
 | `rgbcenter/zotac.py` | Graphics card |
 | `rgbcenter/ram.py` | RAM, through OpenRGB |
+| `rgbcenter/keyboard.py` | Razer keyboard, through Razer's lighting service |
 | `rgbcenter/screen.py` | Reads screen colours for Match the screen |
 | `rgbcenter/cputemp.py`, `tools/cputemp.cs` | CPU temperature: the reader and its helper |
 | `rgbcenter/taskbar.py` | Gives the window its own taskbar icon |
@@ -88,6 +89,12 @@ from everything else:
 Windows only lets administrators reach the memory bus. A private copy of OpenRGB runs as administrator,
 limited to Corsair RAM, and the engine sends it colours 12 times a second.
 
+### Keyboard
+A Razer keyboard is controlled through the lighting service that comes with Razer Synapse, on this PC only.
+The engine sends a 6 by 22 grid of colours up to 25 times a second, and only when something changed. Nothing
+is saved: when RGB Center stops or lets go, the keyboard returns to its Synapse look. Key brightness lifts
+the in-between shades, because light looks dimmer through keycaps. Tested with a Cynosa Chroma.
+
 ### CPU temperature
 This also needs administrator rights. A small helper reads the CPU's own sensor through the PawnIO
 driver. It takes no commands and only reads the sensor when asked.
@@ -110,6 +117,7 @@ driver. It takes no commands and only reads the sensor when asked.
 | Temperature | Follows the graphics card (35 to 80°C) or the CPU (40 to 105°C), from blue to red |
 | Rainbow colours | Colour wipe, Meteor shower, Colliding comets, Scanner, Fan spin, Twinkle and Ripple can use every colour instead of the chosen ones |
 | Fan spin | Neighbouring fans turn opposite ways. Needs the right number of fans and LEDs in Setup |
+| Keyboard | Patterns cross the keys left to right. Ripple spreads in rings and Match the screen lines up with the monitor |
 | Load meter | Each fan, cable and RAM stick fills from green to red with CPU or graphics card use, read twice a second. Also needs the right counts in Setup |
 | Time of day | Warm morning, white midday, deep orange evening and dim night, from the PC's clock. The graphics card changes six times a day |
 | Match the screen | The lights follow whichever monitor you pick, including HDR ones. The graphics card shrinks the picture first, so it costs about 2% of one CPU core. It is read only while in use and never saved |
@@ -176,7 +184,7 @@ Run the tests with:
 .venv\Scripts\python -m pytest tests
 ```
 
-There are 142 tests. They use stand-ins for the hardware, so they never touch the real lights.
+There are 147 tests. They use stand-ins for the hardware, so they never touch the real lights.
 
 The scripts in `tools` were used to answer one question each on the real hardware, such as
 `identify.py` (which header is which), `signal_test.py` (is a flicker the signal or the wiring?) and

@@ -11,6 +11,7 @@ Setup > Stop ends the engine. Tests: `.venv\Scripts\python -m pytest tests`.
 | Fans, Strimers (ARGB headers 1-3, JAF, 12V) | `rgbcenter/msi.py`, USB HID `0DB0:0076` | 40 fps per LED. Never saved to the board, so a reboot restores its own effect until the engine starts |
 | Graphics card (Zotac 5070 Ti, firmware N762A) | `rgbcenter/zotac.py`, NVAPI I2C `0x4B` | The card saves each change itself, so it is written only when settings change. It keeps separate idle and active looks; both must be set |
 | Corsair DDR5 | `rgbcenter/ram.py`, private OpenRGB server on 127.0.0.1:6743 | Needs admin: `tools/install_ram.ps1` adds the logon task "RGB Center RAM" (`-Remove` deletes it) |
+| Razer keyboard | `rgbcenter/keyboard.py`, Razer's lighting service on localhost:54235 | Live, nothing saved. Needs Razer Synapse running; the service only answers to the name `localhost`, not 127.0.0.1 |
 
 - `data/config.json`: settings. `data/rgbcenter.log`: log. `data/factory_state.json`: lighting registers before the first write.
 - `tools/identify.py`: header 1 red, 2 green, 3 blue, JAF yellow, 12V magenta. Stop the engine first.

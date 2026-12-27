@@ -211,12 +211,15 @@ def lava(u, idx, t, cols, ctx):
 
 def ripple(u, idx, t, cols, ctx):
     x, span = _loop(u, ctx)
-    k = np.arange(2 * span)
+    k = np.arange(4 if "y" in ctx else 2 * span)
     q = t * 0.4 + k * 0.618
     n = np.floor(q)
     f = (q - n)[:, None]
     seed = n * 3.7 + k * 11.3
-    d = np.abs((x - span * _hash(seed)[:, None] + span / 2) % span - span / 2)
+    if "y" in ctx:                                      # a flat surface: real rings
+        d = np.hypot(x - _hash(seed)[:, None], ctx["y"] - ctx["y"].max() * _hash(seed + 9)[:, None])
+    else:
+        d = np.abs((x - span * _hash(seed)[:, None] + span / 2) % span - span / 2)
     amp = np.exp(-((d - 0.5 * f) / 0.1) ** 2) * (1 - f) ** 0.7 * np.clip(f / 0.1, 0, 1)
     return _add(amp, level(cols)[(_hash(seed + 5) * len(cols)).astype(int) % len(cols)])
 

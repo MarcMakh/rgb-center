@@ -337,6 +337,95 @@ def test_rainbow_switch(tmp_path):
     assert g("twinkle") == "prism" and g("aurora") == "glide" and g("static") == "static"
 
 
+class Keys:
+    name = "Test Keyboard"
+    def __init__(self): self.connected, self.sent, self.beats, self.closed, self.fail = False, [], 0, 0, False
+    def open(self): self.connected = True
+    def beat(self): self.beats += 1
+    def close(self): self.closed += self.connected; self.connected = False
+    def send(self, f):
+        if self.fail: self.fail = False; raise OSError("gone")
+        self.sent.append(f)
+
+
+def board(tmp_path, effect, t=1.0, **scene):
+    e = make(tmp_path); e._phase["main"] = t; e.ctx["load_gpu"] = 50
+    c = config.clean({"brightness": 100, "scene": {"effect": effect, "colors": ["#0066ff", "#ff0040"], **scene}})
+    return e, e._keys(c).reshape(6, 22, 3).astype(int)
+
+
+def test_patterns_cross_the_keyboard(tmp_path):
+    for n in effects.EFFECTS:
+        assert board(tmp_path, n)[1].shape == (6, 22, 3)
+    lit = (board(tmp_path, "load")[1].max(2) > 100).sum(1)
+    assert lit.tolist() == [11] * 6                                         # half busy: the left half of every row
+    r, back = board(tmp_path, "rainbow", size=100)[1], board(tmp_path, "rainbow", size=100, reverse=True)[1]
+    assert np.abs(r[0] - back[0][::-1]).max() <= 1 and len({tuple(x) for x in r[0]}) == 22
+    e, _ = board(tmp_path, "screen")
+    e._shown = np.zeros((24, 3)); e._shown[:12, 0] = 1; e._shown[12:, 2] = 1    # red on the left of the screen, blue on the right
+    k = e._keys(config.clean({"brightness": 100, "scene": {"effect": "screen", "reverse": True}})).reshape(6, 22, 3)
+    assert (k[:, :10, 0] > 250).all() and (k[:, 12:, 2] > 250).all() and not k[:, :10, 2].any()
+
+
+def test_ripple_makes_rings_on_the_keyboard(tmp_path):
+    rows_differ = [np.abs(np.diff(board(tmp_path, "ripple", t, colors=["#ffffff"])[1][:, :, 0], axis=0)).max() for t in np.arange(0, 8, .5)]
+    assert np.mean(rows_differ) > 25
+
+
+def test_key_brightness_lifts_only_the_dimmer_keys():
+    f = np.array([[0, 0, 0], [40, 10, 0], [128, 64, 0], [255, 0, 0]], np.uint8)
+    up = engine.lift(f, 100, 60).astype(int)
+    assert (engine.lift(f, 100, 0) == f).all() and not up[0].any() and tuple(up[3]) == (255, 0, 0)
+    assert up[1][0] > 80 and abs(up[1][0] / up[1][1] - 4) < .2              # brighter, same colour
+    assert engine.lift(np.array([[127, 60, 0]], np.uint8), 50, 100).max() <= 128        # still obeys the main slider
+
+
+def test_keyboard_follows_and_is_handed_back(tmp_path):
+    k = Keys(); e = engine.Engine(tmp_path / "config.json", Board(), Gpu(), NoRam(), Temp(), keyboard=k)
+    e.update({"brightness": 100, "scene": {"effect": "static", "colors": ["#ff0000"]}})
+    t = __import__("threading").Thread(target=e._key_loop); t.start(); time.sleep(1.5)
+    assert len(k.sent[-1]) == 132 and k.sent[-1][0] == [255, 0, 0] and len(k.sent) < 4 and k.beats      # still picture: hardly any traffic
+    e.update({**e.cfg, "keyboard": {"scene": {"effect": "static", "colors": ["#0000ff"]}}}); time.sleep(.5)
+    assert k.sent[-1][0] == [0, 0, 255] and e.snapshot()["keyboard"].startswith("0000ff")
+    e.update({**e.cfg, "keyboard": {"on": False}}); time.sleep(.6)
+    assert not k.connected and k.closed == 1 and "keyboard" not in e.snapshot()
+    e.update({**e.cfg, "keyboard": {"on": True}}); time.sleep(1.6); assert k.connected
+    k.fail = True; time.sleep(2.2)
+    assert e.status()["keyboard"] == {"ok": False, "error": "gone", "name": "Test Keyboard"}
+    e.stop_evt.set(); t.join(6); assert not t.is_alive()
+
+
+def test_keyboard_talks_to_razers_service():
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from rgbcenter.keyboard import Keyboard
+    seen, answer = [], {"result": 0}
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def do(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"null")
+            seen.append((self.command, self.path, body))
+            out = json.dumps({"uri": f"http://localhost:{srv.server_address[1]}/chromasdk"} if self.command == "POST" else answer).encode()
+            self.send_response(200); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
+        do_POST = do_PUT = do_DELETE = do
+        def log_message(self, *a): pass
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+    k = Keyboard("127.0.0.1", srv.server_address[1], lambda: "Test"); k.open(); k.beat(); k.send([(1, 2, 3)] * 131 + [(255, 0, 0)])
+    m, path, body = seen[-1]
+    assert (m, path) == ("PUT", "/chromasdk/keyboard") and body["effect"] == "CHROMA_CUSTOM"
+    assert [len(r) for r in body["param"]] == [22] * 6 and body["param"][0][0] == 0x030201 and body["param"][5][21] == 0x0000FF
+    answer["result"] = 5
+    with pytest.raises(OSError):
+        k.send([(0, 0, 0)] * 132)
+    k.close(); assert seen[-1][:2] == ("DELETE", "/chromasdk") and not k.connected
+    srv.shutdown(); srv.server_close()
+    with pytest.raises(OSError, match="no Razer keyboard"):
+        Keyboard(finder=lambda: "").open()
+    with pytest.raises(OSError, match="Synapse"):
+        Keyboard("127.0.0.1", srv.server_address[1], lambda: "Test").open()
+
+
 def test_looks_cross_fade(tmp_path):
     e = make(tmp_path); a = config.clean({"scene": {"effect": "static", "colors": ["#ff0000"]}, "brightness": 100})
     b = config.clean({"scene": {"effect": "static", "colors": ["#0000ff"]}, "brightness": 100})

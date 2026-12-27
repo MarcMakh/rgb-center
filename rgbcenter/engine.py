@@ -10,10 +10,11 @@ import numpy as np
 
 from . import config as cfgmod
 from .effects import CYCLE_RATE, EFFECTS, RAINBOW_OK, level, render
+from .keyboard import COLS, ROWS
 from .msi import HEADERS
 
 log = logging.getLogger("rgbcenter")
-FPS, RAM_FPS = 40, 12
+FPS, RAM_FPS, KEY_FPS = 40, 12, 25
 FADE = 0.2                  # seconds to cross from one look to the next
 TEMP_BANDS = {"gpu": (50, 65), "cpu": (65, 95)}
 # the card saves every change, so it only gets cool / warm / hot
@@ -84,6 +85,31 @@ def coords(leds, units, reverse, flow, first, size):
     return p * np.maximum(1, np.round(n / size))
 
 
+def keys(s):
+    """Pattern position of each key, and what effects need to know about a flat surface.
+
+    The keyboard always shows whole patterns, left to right with a slight slant.
+    """
+    row, col = np.divmod(np.arange(ROWS * COLS), COLS)
+    x = COLS - 1 - col if s["reverse"] and s["effect"] not in ("load", "screen") else col
+    step = max(1, round(COLS * 2.5 / s["size"])) / COLS     # a key is about as wide as 2.5 LEDs
+    u = (x + (0 if s["effect"] == "ripple" else 0.4 * row)) * step
+    if s["effect"] == "screen":
+        u = col / (COLS - 1) / 2                            # the effect runs across and back: only go across
+    spot = np.arctan2(row - (ROWS - 1) / 2, x - (COLS - 1) / 2) / (2 * np.pi) % 1 if s["effect"] == "spin" else col / COLS
+    return u, {"ring": True, "fan": True, "unit": np.zeros(len(u), int), "count": COLS, "spot": spot, "y": row * step}
+
+
+def lift(f, brightness, boost):
+    """Brighten the in-between shades: light through keycaps looks dimmer than bare LEDs.
+
+    Keeps each colour, keeps black black, and never goes above the chosen brightness.
+    """
+    top = max(1.0, 255 * brightness / 100)
+    v = np.clip(f.max(1, keepdims=True) / top, 1e-6, 1)
+    return np.minimum(f * v ** (-0.75 * boost / 100) + 0.5, 255).astype(np.uint8)
+
+
 class GpuTemp:
     def __init__(self):
         self.h = None
@@ -127,7 +153,7 @@ class CpuLoad:
 
 
 class Engine:
-    def __init__(self, path, msi, gpu, ram, temp=None, cpu=None, screen=None):
+    def __init__(self, path, msi, gpu, ram, temp=None, cpu=None, screen=None, keyboard=None):
         self.path, self.msi, self.gpu, self.ram = path, msi, gpu, ram
         self.cfg = cfgmod.load(path)
         self.lock = threading.RLock()
@@ -135,9 +161,9 @@ class Engine:
         self.wake = threading.Event()
         self.identify = None                    # {"header", "part", "until"}
         self.frames: dict[str, np.ndarray] = {}
-        self.errors = {"msi": "", "gpu": "", "ram": ""}
+        self.errors = {"msi": "", "gpu": "", "ram": "", "keyboard": ""}
         self.temp = temp or GpuTemp()
-        self.cpu, self.screen = cpu, screen
+        self.cpu, self.screen, self.keyboard = cpu, screen, keyboard
         self._seen = self._shown = None         # screen colours: latest, and smoothed
         self.displays, self.errors["screen"] = [], ""
         self.cpu_load = CpuLoad()
@@ -169,7 +195,7 @@ class Engine:
     # -- control ----------------------------------------------------------
     def start(self):
         for f in (self._msi_loop, self._ram_loop, self._slow_loop) + ((self._cpu_loop,) if self.cpu else ()) + (
-                (self._screen_loop,) if self.screen else ()):
+                (self._screen_loop,) if self.screen else ()) + ((self._key_loop,) if self.keyboard else ()):
             t = threading.Thread(target=f, daemon=True, name=f.__name__)
             t.start()
             self.threads.append(t)
@@ -288,6 +314,8 @@ class Engine:
         except (OSError, ValueError) as e:
             log.warning("hand-over failed: %s", e)
         self.ram.close()
+        if self.keyboard:
+            self.keyboard.close()
 
     def _hand_over(self):
         c = self.live
@@ -331,24 +359,33 @@ class Engine:
                     step(p["id"], p["scene"])
 
     def _part(self, c, key, scene, leds, units, reverse, first, fan=False):
-        if self.alert and c["on"]:
-            swell = 0.5 - 0.5 * np.cos(time.monotonic() / ALERT_PULSE * 2 * np.pi)
-            f = np.zeros((leds, 3), np.uint8)
-            f[:, 0] = round(255 * max(c["brightness"], 50) / 100 * (0.06 + 0.94 * swell))
-            return f
         s = scene or c["scene"]
-        t = self._phase.get(key if scene else "main", 0.0)
         u = coords(leds, units, reverse != s["reverse"], s["flow"], first, s["size"])
-        cols = [tuple(v / 255 for v in rgb(x)) for x in s["colors"]]
-        b = c["brightness"] / 100 if c["on"] else 0
         unit, k, n = places(leds, units)
         flip = reverse != (s["reverse"] and s["effect"] != "load")      # a gauge always fills from the start
+        return self._draw(c, key if scene else "main", s, u, np.arange(first, first + leds, dtype=float), {
+            "ring": s["flow"] == "each", "fan": fan, "count": n, "spot": (n - 1 - k if flip else k) / n,
+            "unit": unit if key != "ram" else unit + first // max(1, leds)})
+
+    def _keys(self, c):
+        s = c["keyboard"]["scene"]
+        u, ctx = keys(s or c["scene"])
+        f = self._draw(c, "keyboard" if s else "main", s or c["scene"], u, np.arange(len(u), dtype=float), ctx)
+        return f if self.alert else lift(f, c["brightness"], c["keyboard"]["boost"])
+
+    def _draw(self, c, clock, s, u, idx, where):
+        """One frame for one part. where: what the effect needs to know about its shape."""
+        if self.alert and c["on"]:
+            swell = 0.5 - 0.5 * np.cos(time.monotonic() / ALERT_PULSE * 2 * np.pi)
+            f = np.zeros((len(u), 3), np.uint8)
+            f[:, 0] = round(255 * max(c["brightness"], 50) / 100 * (0.06 + 0.94 * swell))
+            return f
+        cols = [tuple(v / 255 for v in rgb(x)) for x in s["colors"]]
+        b = c["brightness"] / 100 if c["on"] else 0
         ctx = {"temp": self.ctx.get("temp_cpu" if s["source"] == "cpu" else "temp"), "source": s["source"],
                "load": self.ctx.get("load_" + s["source"]), "hour": hour_now(), "rainbow": s["rainbow"],
-               "screen": self._shown, "spread": s["spread"], "ring": s["flow"] == "each", "fan": fan,
-               "unit": unit if key != "ram" else unit + first // max(1, leds), "count": n,
-               "spot": (n - 1 - k if flip else k) / n}
-        return render(s["effect"], u, np.arange(first, first + leds, dtype=float), t, cols, b, ctx)
+               "screen": self._shown, "spread": s["spread"], **where}
+        return render(s["effect"], u, idx, self._phase.get(clock, 0.0), cols, b, ctx)
 
     def _fade(self, key, frame, c, scene):
         """Cross-fade when the look changes, instead of cutting straight to it."""
@@ -476,6 +513,48 @@ class Engine:
                 self.ram.close()
             self.stop_evt.wait(1 / RAM_FPS)
 
+    def _key_loop(self):
+        kb, sent, last, beat, refresh = self.keyboard, None, time.monotonic(), 0.0, 0.0
+        while not self.stop_evt.is_set():
+            now = time.monotonic()
+            dt, last = min(now - last, 0.25), now
+            c = self.live
+            s = c["keyboard"]["scene"]
+            if s:
+                self._phase["keyboard"] = self._phase.get("keyboard", 0.0) + dt * 0.25 * 12 ** (s["speed"] / 100)
+            if not c["keyboard"]["on"]:         # Synapse has it back
+                if kb.connected:
+                    kb.close()
+                self.frames.pop("keyboard", None)
+                self.errors["keyboard"] = ""
+                self.stop_evt.wait(0.3)
+                continue
+            try:
+                if not kb.connected:
+                    kb.open()
+                    self.errors["keyboard"], sent, beat = "", None, 0.0
+                    self.stop_evt.wait(1)       # it ignores colours at first
+                    continue
+                if now >= beat:
+                    beat = now + 1
+                    kb.beat()
+                f = self._fade("keyboard", self._keys(c), c, s)
+                self.frames["keyboard"] = f
+                b = f.tobytes()
+                if sent != b or now >= refresh:
+                    refresh = now + 2           # again now and then, in case a game took over for a while
+                    kb.send(f.tolist())
+                    sent = b
+            except OSError as e:
+                if self.errors["keyboard"] != str(e):
+                    log.info("keyboard: %s", e)
+                self.errors["keyboard"] = str(e) or "connection lost"
+                kb.close()
+                self.frames.pop("keyboard", None)
+                self.stop_evt.wait(5)
+                continue
+            self.stop_evt.wait(max(0.001, 1 / KEY_FPS - (time.monotonic() - now)))
+
     def gpu_settings(self, c):
         g, s = c["gpu"], c["scene"]
         b = c["brightness"] if c["on"] else 0
@@ -560,7 +639,7 @@ class Engine:
         """The first look that needs the screen, or None: nothing is captured otherwise."""
         if not c["on"]:
             return None
-        looks = [c["scene"], c["ram"]["scene"]] + [p["scene"] for ps in c["headers"].values() for p in ps]
+        looks = [c["scene"], c["ram"]["scene"], c["keyboard"]["scene"]] + [p["scene"] for ps in c["headers"].values() for p in ps]
         return next((s for s in looks if s and s["effect"] == "screen"), None)
 
     def _screen_loop(self):
@@ -662,6 +741,8 @@ class Engine:
         return {"msi": {"ok": self.msi.connected, "error": self.errors["msi"], "fps": round(self.fps)},
                 "gpu": {"ok": self.gpu.connected, "error": self.errors["gpu"], "version": self.gpu.version},
                 "ram": {"ok": self.ram.connected, "error": self.errors["ram"], "leds": self.ram.leds()},
+                "keyboard": {"ok": bool(self.keyboard and self.keyboard.connected), "error": self.errors["keyboard"],
+                             "name": self.keyboard.name if self.keyboard else ""},
                 "gpu_temp": self.ctx["gpu_temp"], "cpu_temp": self.ctx["cpu_temp"],
                 "cpu_error": self.cpu.error if self.cpu else "", "sync": self.sync_status(), "identify": self.identify,
                 "alert": self.alert, "cpu_load": self.ctx["cpu_load"], "gpu_load": self.ctx["gpu_load"],
