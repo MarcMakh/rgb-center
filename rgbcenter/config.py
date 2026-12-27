@@ -13,7 +13,7 @@ from .msi import HEADERS
 from .zotac import MODES as GPU_MODES
 
 SCENE = {"effect": "rainbow", "colors": ["#7c3aed", "#06b6d4"], "speed": 40, "reverse": False, "flow": "all", "size": 30, "source": "gpu",
-         "spread": True, "display": 0}
+         "spread": True, "display": 0, "rainbow": False}
 KINDS = ("fan", "strimer", "strip")
 DEFAULT = {
     "on": True, "still": False, "brightness": 80, "setup_done": False, "scene": SCENE,
@@ -51,7 +51,8 @@ def clean_scene(s):
             "flow": "each" if s.get("flow") == "each" else "all",
             "size": _int(s.get("size"), 6, 240, 30),
             "source": "cpu" if s.get("source") == "cpu" else "gpu",
-            "spread": bool(s.get("spread", True)), "display": _int(s.get("display"), 0, 7, 0)}
+            "spread": bool(s.get("spread", True)), "display": _int(s.get("display"), 0, 7, 0),
+            "rainbow": bool(s.get("rainbow"))}
 
 
 def clean_sync(raw):

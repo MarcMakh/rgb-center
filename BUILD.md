@@ -94,8 +94,13 @@ driver. It takes no commands and only reads the sensor when asked.
 
 ## Effects and features
 
-**Effects:** Solid, Gradient flow, Rainbow wave, Colour cycle, Breathing, Comet, Rainbow comet, Twinkle, Fire,
-Temperature and Match the screen.
+| Group | Effects |
+|---|---|
+| Simple | Solid, Breathing, Colour cycle, Rainbow wave, Gradient flow, Colour wipe |
+| Movement | Comet, Rainbow comet, Meteor shower, Colliding comets, Scanner, Fan spin |
+| Calm | Aurora, Ocean, Lava lamp |
+| Lively | Twinkle, Ripple, Plasma, Fire |
+| Follows your PC | Temperature, Load meter, Time of day, Match the screen |
 
 | Feature | How it works |
 |---|---|
@@ -103,6 +108,10 @@ Temperature and Match the screen.
 | Stop effects | Holds every light on one steady colour, then brings the effects back |
 | Turn lights off | Everything goes dark and the last look is remembered |
 | Temperature | Follows the graphics card (35 to 80°C) or the CPU (40 to 105°C), from blue to red |
+| Rainbow colours | Colour wipe, Meteor shower, Colliding comets, Scanner, Fan spin, Twinkle and Ripple can use every colour instead of the chosen ones |
+| Fan spin | Neighbouring fans turn opposite ways. Needs the right number of fans and LEDs in Setup |
+| Load meter | Each fan, cable and RAM stick fills from green to red with CPU or graphics card use, read twice a second. Also needs the right counts in Setup |
+| Time of day | Warm morning, white midday, deep orange evening and dim night, from the PC's clock. The graphics card changes six times a day |
 | Match the screen | The lights follow whichever monitor you pick, including HDR ones. The graphics card shrinks the picture first, so it costs about 2% of one CPU core. It is read only while in use and never saved |
 | Overheat alert | Pulses red when the CPU stays at 95°C or the graphics card at 84°C for 5 seconds. Both can be changed |
 | Match the card's timing | On Colour cycle, tapping when the card turns red makes the other lights follow the card |
@@ -167,7 +176,7 @@ Run the tests with:
 .venv\Scripts\python -m pytest tests
 ```
 
-There are 82 tests. They use stand-ins for the hardware, so they never touch the real lights.
+There are 142 tests. They use stand-ins for the hardware, so they never touch the real lights.
 
 The scripts in `tools` were used to answer one question each on the real hardware, such as
 `identify.py` (which header is which), `signal_test.py` (is a flicker the signal or the wiring?) and

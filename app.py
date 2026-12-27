@@ -52,7 +52,7 @@ def admin_setup(script, remove=False):
 
 
 def make_handler(engine, port, shutdown):
-    from rgbcenter.effects import EFFECTS
+    from rgbcenter.effects import EFFECTS, RAINBOW_OK
     from rgbcenter.msi import HEADERS
     from rgbcenter.zotac import MODES
     hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
@@ -85,7 +85,8 @@ def make_handler(engine, port, shutdown):
             if path == "/api/state":
                 return self.reply({
                     "app": "rgbcenter", "config": engine.cfg, "status": engine.status(), "autostart": STARTUP.exists(),
-                    "effects": [{"id": k, "name": v[1], "colors": v[2], "max": v[3], "animated": v[4]}
+                    "effects": [{"id": k, "name": v[1], "colors": v[2], "max": v[3], "animated": v[4],
+                                 "group": v[5], "rainbow": k in RAINBOW_OK}
                                 for k, v in EFFECTS.items()],
                     "headers": {h: v[4] for h, v in HEADERS.items()}, "gpu_modes": list(MODES)})
             if path == "/api/live":

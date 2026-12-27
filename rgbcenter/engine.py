@@ -9,7 +9,7 @@ import time
 import numpy as np
 
 from . import config as cfgmod
-from .effects import CYCLE_RATE, EFFECTS, level, render
+from .effects import CYCLE_RATE, EFFECTS, RAINBOW_OK, level, render
 from .msi import HEADERS
 
 log = logging.getLogger("rgbcenter")
@@ -23,14 +23,48 @@ ALERT_PULSE = 1.4           # seconds per pulse: a slow swell, never a strobe
 # Closest effect each device can run by itself.
 GPU_MAP = {"static": "static", "gradient": "glide", "rainbow": "prism", "cycle": "fade", "breathing": "breathe",
            "comet": "beacon", "comet_rainbow": "prism", "twinkle": "bokeh", "fire": "static", "temperature": "static",
-           "screen": "static"}
+           "screen": "static", "wipe": "glide", "meteors": "beacon", "collide": "beacon", "scanner": "beacon",
+           "spin": "beacon", "aurora": "glide", "ocean": "glide", "lava": "glide", "ripple": "bokeh", "plasma": "prism",
+           "load": "static", "daytime": "static"}
 MSI_MAP = {"static": "static", "gradient": "wave", "rainbow": "wave", "cycle": "wave", "breathing": "breathing",
            "comet": "meteor", "comet_rainbow": "wave", "twinkle": "lightning", "fire": "fire", "temperature": "static",
-           "screen": "static"}
+           "screen": "static", "wipe": "wave", "meteors": "meteor", "collide": "meteor", "scanner": "meteor",
+           "spin": "meteor", "aurora": "wave", "ocean": "wave", "lava": "wave", "ripple": "wave", "plasma": "wave",
+           "load": "static", "daytime": "static"}
+# Time of day on the card: one colour per part of the day (from this hour, colour of that hour),
+# so it is saved to the card's memory a handful of times a day.
+DAY_PARTS = [(0, 2), (5.5, 6.5), (8, 9), (11, 13), (16.5, 17.5), (18.5, 19.5), (21, 2)]
+
+
+def is_rainbow(s):
+    return s["effect"] in ("rainbow", "cycle", "comet_rainbow") or s["rainbow"] and s["effect"] in RAINBOW_OK
+
+
+def hour_now():
+    t = time.localtime()
+    return t.tm_hour + t.tm_min / 60 + t.tm_sec / 3600
+
+
+def day_part(hour):
+    return max(i for i, (start, _) in enumerate(DAY_PARTS) if hour >= start)
+
+
+def one_colour(effect, ctx):
+    """An effect that shows the same colour everywhere, as bytes."""
+    return tuple(int(x) for x in render(effect, np.zeros(1), np.zeros(1), 0, [], 1.0, ctx)[0])
 
 
 def rgb(h):
     return tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def places(leds, units):
+    """Which fan or row each LED is on, its place there, and how many LEDs that one has."""
+    i = np.arange(leds)
+    per = max(1, leds // max(1, units))
+    unit = np.minimum(i // per, units - 1)
+    n = np.where(unit == units - 1, leds - per * (units - 1), per)
+    return unit, i - unit * per, n
 
 
 def coords(leds, units, reverse, flow, first, size):
@@ -42,10 +76,8 @@ def coords(leds, units, reverse, flow, first, size):
     i = np.arange(leds)
     if flow != "each":
         return (first + (leds - 1 - i if reverse else i)) / size
-    per = max(1, leds // max(1, units))
-    unit = np.minimum(i // per, units - 1)
-    n = np.where(unit == units - 1, leds - per * (units - 1), per)
-    p = (i - unit * per) / n
+    _, k, n = places(leds, units)
+    p = k / n
     if reverse:
         p = 1 - p - 1 / n
     # Whole repeats only, so the pattern joins up around a fan.
@@ -69,6 +101,30 @@ class GpuTemp:
             return t.value
         return None
 
+    def load(self):
+        """How busy the card is, in percent."""
+        u = (ctypes.c_uint * 2)()       # graphics, memory
+        if self.h and self.n.nvmlDeviceGetUtilizationRates(self.h, u) == 0:
+            return u[0]
+        return None
+
+
+class CpuLoad:
+    """How busy the processor is, in percent, since the last look."""
+
+    def __init__(self):
+        self.last = None
+
+    def read(self):
+        idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
+        if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+        now, last = (idle.value, kernel.value + user.value), self.last      # kernel time includes idle
+        self.last = now
+        if last is None or now[1] <= last[1]:
+            return None
+        return round(100 * (1 - min(1, (now[0] - last[0]) / (now[1] - last[1]))))
+
 
 class Engine:
     def __init__(self, path, msi, gpu, ram, temp=None, cpu=None, screen=None):
@@ -84,7 +140,9 @@ class Engine:
         self.cpu, self.screen = cpu, screen
         self._seen = self._shown = None         # screen colours: latest, and smoothed
         self.displays, self.errors["screen"] = [], ""
-        self.ctx = {"gpu_temp": None, "cpu_temp": None}
+        self.cpu_load = CpuLoad()
+        self._day = None
+        self.ctx = {"gpu_temp": None, "cpu_temp": None, "gpu_load": None, "cpu_load": None}
         self.fps = 0.0
         self._phase: dict[str, float] = {}
         self._rev = 0
@@ -238,20 +296,21 @@ class Engine:
                 continue
             s = parts[0]["scene"] or c["scene"]
             mode = MSI_MAP[s["effect"]] if c["on"] and c["brightness"] else "off"
-            cols = [rgb(x) for x in s["colors"]]
+            cols = [one_colour("daytime", {"hour": hour_now()})] if s["effect"] == "daytime" else [rgb(x) for x in s["colors"]]
             self.msi.set_effect(h, mode, cols[:1] if mode in ("static", "breathing") else cols,
                                 speed=s["speed"] // 34, brightness=max(1, round(c["brightness"] / 20)),
-                                rainbow=s["effect"] in ("rainbow", "cycle"), reverse=s["reverse"],
+                                rainbow=is_rainbow(s), reverse=s["reverse"],
                                 leds=sum(p["leds"] for p in parts))
         self.msi.flush()
 
     # -- rendering --------------------------------------------------------
     def _advance(self, dt, c):
-        for key, shown in (("gpu_temp", "temp"), ("cpu_temp", "temp_cpu")):
+        for key, shown, tau in (("gpu_temp", "temp", 2), ("cpu_temp", "temp_cpu", 2),
+                                ("gpu_load", "load_gpu", 0.6), ("cpu_load", "load_cpu", 0.6)):
             raw = self.ctx[key]
             if raw is not None:     # glide between readings; keep the last one if a read fails
                 now = self.ctx.get(shown, raw)
-                self.ctx[shown] = now + (raw - now) * min(1.0, dt / 2)
+                self.ctx[shown] = now + (raw - now) * min(1.0, dt / tau)
 
         s = self._screen_scene(c)
         if s and self._seen is not None:
@@ -271,7 +330,7 @@ class Engine:
                 if p["scene"]:
                     step(p["id"], p["scene"])
 
-    def _part(self, c, key, scene, leds, units, reverse, first):
+    def _part(self, c, key, scene, leds, units, reverse, first, fan=False):
         if self.alert and c["on"]:
             swell = 0.5 - 0.5 * np.cos(time.monotonic() / ALERT_PULSE * 2 * np.pi)
             f = np.zeros((leds, 3), np.uint8)
@@ -282,14 +341,20 @@ class Engine:
         u = coords(leds, units, reverse != s["reverse"], s["flow"], first, s["size"])
         cols = [tuple(v / 255 for v in rgb(x)) for x in s["colors"]]
         b = c["brightness"] / 100 if c["on"] else 0
-        ctx = {"temp": self.ctx.get("temp_cpu" if s["source"] == "cpu" else "temp"), "source": s["source"], "screen": self._shown, "spread": s["spread"]}
+        unit, k, n = places(leds, units)
+        flip = reverse != (s["reverse"] and s["effect"] != "load")      # a gauge always fills from the start
+        ctx = {"temp": self.ctx.get("temp_cpu" if s["source"] == "cpu" else "temp"), "source": s["source"],
+               "load": self.ctx.get("load_" + s["source"]), "hour": hour_now(), "rainbow": s["rainbow"],
+               "screen": self._shown, "spread": s["spread"], "ring": s["flow"] == "each", "fan": fan,
+               "unit": unit if key != "ram" else unit + first // max(1, leds), "count": n,
+               "spot": (n - 1 - k if flip else k) / n}
         return render(s["effect"], u, np.arange(first, first + leds, dtype=float), t, cols, b, ctx)
 
     def _fade(self, key, frame, c, scene):
         """Cross-fade when the look changes, instead of cutting straight to it."""
         s, now = scene or c["scene"], time.monotonic()
         look = (c["on"], c["brightness"], s["effect"], tuple(s["colors"]), s["reverse"], s["flow"], s["size"], s["source"],
-                s["spread"], bool(self.alert))
+                s["spread"], s["rainbow"], bool(self.alert))
         st = self._looks.get(key)
         if st is None or st["shown"].shape != frame.shape:
             st = self._looks[key] = {"look": look, "old": frame, "start": -FADE, "shown": frame}
@@ -316,7 +381,8 @@ class Engine:
                         f[:] = (90, 90, 90)
                         f[-1] = (255, 0, 0)     # marks the last LED while counting
                 else:
-                    f = self._part(c, p["id"], p["scene"], p["leds"], p["units"], p["reverse"], first)
+                    f = self._part(c, p["id"], p["scene"], p["leds"], p["units"], p["reverse"], first,
+                                   p["kind"] == "fan")
                     f = self._fade(p["id"], f, c, p["scene"])
                 bufs.append(f)
                 self.frames[p["id"]] = f
@@ -398,7 +464,7 @@ class Engine:
             try:
                 counts = self.ram.leds()
                 for i, n in enumerate(counts):
-                    f = self._part(c, "ram", s, n, 1, False, i * n)
+                    f = self._part(c, "ram", s, n, 1, False, i * n, True)
                     f = np.zeros_like(f) if self.identify else self._fade(f"ram{i}", f, c, s)
                     self.frames[f"ram{i}"] = f
                     b = f.tobytes()
@@ -420,15 +486,19 @@ class Engine:
         if g["mode"] != "follow":
             return dict(mode=g["mode"], c1=rgb(g["color"]), brightness=b, speed=g["speed"])
         cols = [rgb(x) for x in s["colors"]]
-        if s["effect"] in ("gradient", "comet", "breathing"):
+        mode = "prism" if is_rainbow(s) and s["effect"] in RAINBOW_OK else GPU_MAP[s["effect"]]
+        if s["effect"] in ("comet", "breathing", "meteors", "collide", "scanner", "spin") or mode == "glide":
             cols = [tuple(int(v) for v in x) for x in np.rint(level(np.array(cols) / 255) * 255)]
         c1 = (255, 70, 0) if s["effect"] == "fire" else cols[0]
         if s["effect"] == "temperature":
             t = GPU_BAND_TEMPS[self._band or 0]
-            c1 = tuple(int(x) for x in render("temperature", np.zeros(1), np.zeros(1), 0, [], 1.0, {"temp": t})[0])
+            c1 = one_colour("temperature", {"temp": t})
+        if s["effect"] == "daytime":
+            c1 = one_colour("daytime", {"hour": DAY_PARTS[day_part(hour_now())][1]})
         c2 = cols[1] if len(cols) > 1 else (0, 0, 0)
         # One colour cannot flow: the card would glide between it and black, i.e. flash.
-        mode = "static" if s["effect"] == "gradient" and len(cols) < 2 else GPU_MAP[s["effect"]]
+        if mode == "glide" and len(cols) < 2:
+            mode = "static"
         if mode in ("fade", "prism"):       # these ignore colours: do not restart them over one
             c1, c2 = (255, 0, 0), (0, 0, 0)
         return dict(mode=mode, c1=c1, c2=c2, brightness=b,
@@ -437,14 +507,19 @@ class Engine:
 
     def _slow_loop(self):
         """GPU writes, temperature and saving: nothing here needs to be quick."""
-        retry = temp_due = 0.0
+        retry = temp_due = load_due = 0.0
         while not self.stop_evt.is_set():
             now = time.monotonic()
+            if now >= load_due:
+                load_due = now + 0.5
+                self.ctx["cpu_load"] = self.cpu_load.read()
+                self.ctx["gpu_load"] = getattr(self.temp, "load", lambda: None)()
             if now >= temp_due:
                 temp_due = now + 2
                 self.ctx["gpu_temp"] = self.temp.read()
                 self._track_band(now)
                 self._track_alert(now)
+                self._track_day(now)
             if not self.gpu.connected and now >= retry:
                 retry = now + 30
                 try:
@@ -532,6 +607,13 @@ class Engine:
             if scene["effect"] == "temperature" and self.cfg["gpu"]["mode"] == "follow":
                 self._gpu_due = now
 
+    def _track_day(self, now):
+        """The card holds one colour for each part of the day."""
+        part, before = day_part(hour_now()), self._day
+        self._day = part
+        if before not in (None, part) and self.live["scene"]["effect"] == "daytime" and self.cfg["gpu"]["mode"] == "follow":
+            self._gpu_due = now
+
     def _track_alert(self, now):
         """Start after ALERT_HOLD s too hot; end once clearly cooler, so it cannot flicker on and off."""
         a, before = self.cfg["alert"], self.alert
@@ -582,7 +664,7 @@ class Engine:
                 "ram": {"ok": self.ram.connected, "error": self.errors["ram"], "leds": self.ram.leds()},
                 "gpu_temp": self.ctx["gpu_temp"], "cpu_temp": self.ctx["cpu_temp"],
                 "cpu_error": self.cpu.error if self.cpu else "", "sync": self.sync_status(), "identify": self.identify,
-                "alert": self.alert,
+                "alert": self.alert, "cpu_load": self.ctx["cpu_load"], "gpu_load": self.ctx["gpu_load"],
                 "displays": self.displays, "screen_error": self.errors["screen"]}
 
     def snapshot(self):

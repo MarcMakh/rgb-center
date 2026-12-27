@@ -113,7 +113,7 @@ def test_coords():
 
 @pytest.mark.parametrize("flow", ["all", "each"])
 @pytest.mark.parametrize("leds,units", [(240, 1), (130, 9), (16, 1)])
-@pytest.mark.parametrize("effect", ["gradient", "rainbow", "comet", "comet_rainbow"])
+@pytest.mark.parametrize("effect", ["gradient", "rainbow", "comet", "comet_rainbow", "meteors", "scanner", "plasma"])
 def test_pattern_visible_on_one_fan(tmp_path, flow, leds, units, effect):
     """16 real LEDs must show a pattern even when Setup has the wrong count."""
     e = make(tmp_path); c = config.clean({"scene": {"effect": effect, "colors": ["#00e5a8", "#a020f0"], "flow": flow}, "brightness": 100})
@@ -265,6 +265,76 @@ def test_rainbow_comet_has_a_bright_head_and_a_rainbow_tail():
     lit = tail[tail.sum(1) > 20]
     assert {0, 1, 2} == set(lit.argmax(1)) and len(lit) > 55                # every colour shows before it fades
     assert (np.diff(tail.sum(1)) <= 4).all() and tail[-5:].sum() == 0       # only ever fades, then a dark gap
+
+
+NEW = ["wipe", "meteors", "collide", "scanner", "spin", "aurora", "ocean", "lava", "ripple", "plasma", "load", "daytime"]
+
+
+def fans(tmp_path, effect, t, flow="each", leds=64, units=4, load=None, fan=True, **scene):
+    e = make(tmp_path); e._phase["main"] = t; e.ctx["load_gpu"] = load
+    c = config.clean({"brightness": 100, "scene": {"effect": effect, "colors": ["#0066ff", "#ff0040"], "flow": flow, **scene}})
+    return e._part(c, "x", None, leds, units, False, 0, fan).astype(int)
+
+
+def test_every_effect_is_known_to_every_device():
+    assert set(engine.GPU_MAP) == set(engine.MSI_MAP) == set(effects.EFFECTS) and set(NEW) < set(effects.EFFECTS)
+    assert set(engine.GPU_MAP.values()) <= set(zotac.MODES) and set(engine.MSI_MAP.values()) <= set(msi.MODES)
+    assert set(effects.RAINBOW_OK) < set(effects.EFFECTS)
+
+
+@pytest.mark.parametrize("flow", ["all", "each"])
+@pytest.mark.parametrize("name", [n for n in NEW if n not in ("load", "daytime")])
+def test_new_patterns_move_without_flashing(tmp_path, name, flow):
+    f = np.array([fans(tmp_path, name, 30 + k * .022, flow, 270, 3, size=90) for k in range(500)])      # 12 s at half speed
+    assert (f.max(0) - f.min(0)).max(1).mean() > 60                         # every LED takes part
+    light = f.sum((1, 2)) / f[0].size / 255
+    assert light.max() > .04 and np.abs(np.diff(light)).max() < .03         # the case never jumps in brightness
+
+
+@pytest.mark.parametrize("name", ["aurora", "ocean", "lava", "plasma", "ripple"])
+def test_smooth_patterns_join_up_around_a_fan(tmp_path, name):
+    for t in np.arange(5, 25, 1.7):
+        ring = fans(tmp_path, name, t, leds=60, units=1, size=60)
+        steps = np.abs(np.diff(np.vstack([ring, ring[:1]]), axis=0)).max(1)
+        assert steps[-1] <= steps[:-1].max() + 8
+
+
+def test_neighbouring_fans_spin_opposite_ways(tmp_path):
+    def head(t, unit):
+        ring = fans(tmp_path, "spin", t, colors=["#ff0000", "#0000ff"])[unit * 16:unit * 16 + 16]
+        return ring[:, 0].argmax()                                          # where the red arm starts
+    way = [((head(1.15, u) - head(1.0, u) + 8) % 16) - 8 for u in range(4)]
+    assert way[0] > 0 > way[1] and way[2] > 0 > way[3]
+
+
+def test_load_meter_fills_each_fan(tmp_path):
+    lit = lambda v, **k: (fans(tmp_path, "load", 0, load=v, **k).max(1) > 100).reshape(4, 16).sum(1).tolist()
+    assert lit(0) == [0] * 4 and lit(50) == [8] * 4 and lit(100) == [16] * 4
+    assert lit(50, reverse=True) == [8] * 4 and fans(tmp_path, "load", 0, load=50, reverse=True)[0].max() > 100
+    quiet, flat_out = (fans(tmp_path, "load", 0, load=v, leds=1, units=1)[0] for v in (0, 100))
+    assert quiet.argmax() == 1 and flat_out.argmax() == 0                   # a single light shows it by colour
+    c = engine.CpuLoad(); c.read(); time.sleep(.1); assert 0 <= c.read() <= 100
+
+
+def test_time_of_day(tmp_path, monkeypatch):
+    at = lambda h: effects.render("daytime", np.zeros(1), np.zeros(1), 0, [], 1, {"hour": h})[0].astype(int)
+    assert at(13).min() > 170 and at(7)[0] > 2 * at(7)[2] and at(19.5)[1] < 60 and at(2).sum() < 60
+    day = np.array([at(h) for h in np.arange(0, 24.01, .05)])
+    assert np.abs(np.diff(day, axis=0)).max() < 12 and (day[0] == day[-1]).all()
+    e = make(tmp_path); e.cfg = config.clean({"scene": {"effect": "daytime"}}); looks = []
+    for h in np.arange(0, 24, .1):
+        monkeypatch.setattr(engine, "hour_now", lambda h=h: h)
+        e._gpu_due = 0; e._track_day(1.0)
+        if e._gpu_due:
+            looks.append(e.gpu_settings(e.live)["c1"])
+    assert len(looks) == 6 == len(set(looks))                               # the card is written six times a day
+
+
+def test_rainbow_switch(tmp_path):
+    hues = lambda **k: {tuple(np.round(p / p.max(), 1)) for p in fans(tmp_path, "twinkle", 3, leds=240, units=1, **k) if p.max() > 60}
+    assert len(hues()) <= 2 < 8 < len(hues(rainbow=True))
+    e = make(tmp_path); g = lambda fx: e.gpu_settings(config.clean({"scene": {"effect": fx, "rainbow": True}}))["mode"]
+    assert g("twinkle") == "prism" and g("aurora") == "glide" and g("static") == "static"
 
 
 def test_looks_cross_fade(tmp_path):
