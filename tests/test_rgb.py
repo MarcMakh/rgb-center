@@ -267,7 +267,8 @@ def test_rainbow_comet_has_a_bright_head_and_a_rainbow_tail():
     assert (np.diff(tail.sum(1)) <= 4).all() and tail[-5:].sum() == 0       # only ever fades, then a dark gap
 
 
-NEW = ["wipe", "meteors", "collide", "scanner", "spin", "aurora", "ocean", "lava", "ripple", "plasma", "load", "daytime"]
+NEW = ["wipe", "meteors", "collide", "scanner", "spin", "aurora", "ocean", "lava", "ripple", "plasma", "load", "daytime",
+       "rain", "helix", "snake", "fireworks"]
 
 
 def fans(tmp_path, effect, t, flow="each", leds=64, units=4, load=None, fan=True, **scene):
@@ -291,7 +292,7 @@ def test_new_patterns_move_without_flashing(tmp_path, name, flow):
     assert light.max() > .04 and np.abs(np.diff(light)).max() < .03         # the case never jumps in brightness
 
 
-@pytest.mark.parametrize("name", ["aurora", "ocean", "lava", "plasma", "ripple"])
+@pytest.mark.parametrize("name", ["aurora", "ocean", "lava", "plasma", "ripple", "helix"])
 def test_smooth_patterns_join_up_around_a_fan(tmp_path, name):
     for t in np.arange(5, 25, 1.7):
         ring = fans(tmp_path, name, t, leds=60, units=1, size=60)
@@ -383,7 +384,7 @@ def test_key_brightness_lifts_only_the_dimmer_keys():
 def test_keyboard_follows_and_is_handed_back(tmp_path):
     k = Keys(); e = engine.Engine(tmp_path / "config.json", Board(), Gpu(), NoRam(), Temp(), keyboard=k)
     e.update({"brightness": 100, "scene": {"effect": "static", "colors": ["#ff0000"]}})
-    t = __import__("threading").Thread(target=e._gear_loop, args=("keyboard", k, e._keys, 25)); t.start(); time.sleep(1.5)
+    t = __import__("threading").Thread(daemon=True, target=e._gear_loop, args=("keyboard", k, e._keys, 25)); t.start(); time.sleep(1.5)
     assert len(k.sent[-1]) == 132 and k.sent[-1][0] == [255, 0, 0] and len(k.sent) < 4 and k.beats      # still picture: hardly any traffic
     e.update({**e.cfg, "keyboard": {"scene": {"effect": "static", "colors": ["#0000ff"]}}}); time.sleep(.5)
     assert k.sent[-1][0] == [0, 0, 255] and e.snapshot()["keyboard"].startswith("0000ff")
@@ -391,7 +392,7 @@ def test_keyboard_follows_and_is_handed_back(tmp_path):
     assert not k.connected and k.closed == 1 and "keyboard" not in e.snapshot()
     e.update({**e.cfg, "keyboard": {"on": True}}); time.sleep(1.6); assert k.connected
     k.fail = True; time.sleep(2.2)
-    assert e.status()["keyboard"] == {"ok": False, "error": "gone", "name": "Test Keyboard"}
+    assert e.status()["keyboard"] == {"ok": False, "error": "gone", "name": "Test Keyboard", "shared": False}
     e.stop_evt.set(); t.join(6); assert not t.is_alive()
 
 
@@ -412,6 +413,29 @@ class FakeMouse:
         return 20
     def read(self, n, ms): return list(self.out.pop(0)) if self.out else []
     def close(self): self.closed = True
+
+
+def test_mouse_survives_lost_replies_and_notices_a_rival():
+    from rgbcenter.mouse import Mouse
+    class Busy(FakeMouse):
+        n = 0
+        def write(self, m):
+            self.n += 1
+            if self.n % 3 == 0:                                             # two programs at once: this one is lost
+                self.out.append(bytes([0x11, 0xFF, 2, 0x3C]) + bytes(16)); return 20
+            return super().write(m)
+    raw = Busy(); m = Mouse(lambda: ("p", "Test Mouse"), lambda p: raw); m.open()
+    for i in range(12): m.send([(i, 0, 0), (0, i, 0)])
+    assert m.connected and m.shared and raw.effect[0][2] == 11 and raw.effect[1][3] == 11
+    m.close(); assert not m.shared
+    raw = FakeMouse(); m = Mouse(lambda: ("p", "Test Mouse"), lambda p: raw); m.open(); m.send([(1, 2, 3)] * 2)
+    assert not m.shared                                                     # G HUB's ordinary questions don't count
+    real, raw.write = raw.write, lambda d: 20                               # gone quiet
+    m.send([(9, 9, 9)] * 2); assert m.beat() and m.connected                # for a moment: carry on, and send the colours again
+    raw.write = real; m.send([(7, 7, 7)] * 2); assert raw.effect[1][2] == 7
+    raw.write, m.patience = lambda d: 20, 0
+    with pytest.raises(OSError, match="didn't answer"): m.beat()
+    with pytest.raises(OSError, match="didn't answer"): m.send([(1, 1, 1)] * 2)
 
 
 def test_mouse_is_never_saved_to_and_is_handed_back():
@@ -693,3 +717,151 @@ def test_screen_is_only_read_while_it_is_used(tmp_path):
     finally:
         e.stop_evt.set(); t.join(3)
     assert not t.is_alive()
+
+
+# -- eleven additions: patterns, key presses, games, being away, focus timer ----
+class FakeWatch:
+    def __init__(self): self.keys, self.clicks, self.away, self.video, self.open, self.looks = [], 0, 0.0, False, [], 0
+    def presses(self):
+        self.looks += 1; k, c = self.keys, self.clicks; self.keys, self.clicks = [], 0
+        return k, c
+    def idle(self): return self.away
+    def busy(self): return self.video
+    def windows(self): return [{"name": "x", "path": p} for p in self.open]
+    def library(self): return [{"name": "Halo", "path": "D:\\Games\\Halo"}]
+
+
+def watched(tmp_path, **cfg):
+    e = make(tmp_path); e.watch = FakeWatch(); e.cfg = config.clean({"brightness": 100, **cfg})
+    return e
+
+
+def test_heartbeat_and_candle_are_gentle():
+    beat = frames("heartbeat", ["#ff0030"], 8)[:, 0]                        # 40 frames for one unit of time
+    peaks = [i for i in range(1, len(beat) - 1) if beat[i - 1] < beat[i] >= beat[i + 1] and beat[i] > 60]
+    assert len(peaks) == 12 and beat.min() > 0 and np.abs(np.diff(beat)).max() < 60      # two soft pulses each time, never dark
+    flame = frames("candle", [], 60)
+    assert (flame[:, 0] > 2 * flame[:, 1]).all() and (flame[:, 1] > flame[:, 2]).all() and flame[:, 0].min() > 40
+    assert np.abs(np.diff(flame[:, 0])).max() < 12                          # calmer than fire
+    assert np.abs(np.diff(frames("fire", [], 60)[:, 0])).max() > 24
+
+
+def test_helix_strands_pass_without_turning_white(tmp_path):
+    for t in np.arange(0, 6, .1):
+        f = fans(tmp_path, "helix", t, "all", 180, 1, size=90, colors=["#ff0000", "#0000ff"])
+        assert (f[:, 0] + f[:, 2]).max() < 290
+    k = board(tmp_path, "helix", 2.0, colors=["#ff0000", "#0000ff"])[1]
+    assert (k[:, :, 0].argmax(0) != k[:, :, 2].argmax(0)).mean() > .6       # two separate strands on the keys
+
+
+def test_the_snake_plays_by_the_rules():
+    game = effects._snake_game()
+    for (body, dot), (after, _) in zip(game, game[1:]):
+        assert len(set(body)) == len(body) and dot not in body[1:]
+        assert abs(after[0][0] - body[0][0]) + abs(after[0][1] - body[0][1]) == 1 and after[0] not in body[:-1]
+        assert all(0 <= r < 6 and 0 <= c < 22 for r, c in body)
+    assert max(len(b) for b, _ in game) > 12 and len({d for _, d in game}) > 25
+
+
+def test_rain_falls_and_fireworks_climb(tmp_path):
+    def middle(k): return (k.max(2) * np.arange(6)[:, None]).sum(0) / np.maximum(k.max(2).sum(0), 1)
+    a, b = (board(tmp_path, "rain", t)[1] for t in (4.0, 4.1))
+    both = (a.max(2).max(0) > 90) & (b.max(2).max(0) > 90)
+    assert both.sum() > 4 and np.median((middle(b) - middle(a))[both]) > .1
+    e = make(tmp_path); c = config.clean({"brightness": 100, "scene": {"effect": "rain", "size": 20}}); drops = []
+    for t in (4.0, 4.1):
+        e._phase["main"] = t; drops.append(e._part(c, "ram", None, 10, 1, False, 0, True).max(1).astype(int))
+    shift = lambda n: np.abs(np.roll(drops[0], n) - drops[1]).sum()
+    assert min(shift(-1), shift(-2)) < min(shift(1), shift(2))              # sticks are numbered from the bottom
+    lit = np.array([board(tmp_path, "fireworks", t)[1].max(2) for t in np.arange(0, 30, .05)])
+    assert (lit[:, 5].max(1) > 60).any() and lit[:, :4].max() > 150 and (lit.max(0) > 40).mean() > .8
+
+
+def test_typing_sends_a_ring_from_the_key(tmp_path, monkeypatch):
+    clock = [100.0]; monkeypatch.setattr(engine.time, "monotonic", lambda: clock[0])
+    e = watched(tmp_path, scene={"effect": "typing", "colors": ["#0000ff", "#ff0000"], "speed": 50})
+    look = lambda: e._keys(e.live).reshape(6, 22, 3).astype(int)[:, :, 0]
+    assert look().max() == 0; e._presses.append((100.0, 2, 10, 1)); rings = []
+    for clock[0] in (100.1, 100.4, 100.7):
+        red = look(); r, c = np.unravel_index(red.argmax(), red.shape); rings.append(np.hypot(r - 2, c - 10))
+    assert rings[0] < 2 < rings[1] < rings[2]
+    clock[0] = 103; assert look().max() == 0                                # gone again
+    calm = e._mouse(e.live)[0].astype(int); e._clicks.append((103.0, 1)); clock[0] = 103.08
+    assert e._mouse(e.live)[0][0] > 80 and calm[0] == 0 and calm[2] > 10
+    assert e.gpu_settings(e.live)["mode"] == "static"                       # the card is not written for each key
+
+
+def test_keys_are_only_read_for_typing_ripples(tmp_path):
+    e = watched(tmp_path, scene={"effect": "plasma"}); t = __import__("threading").Thread(daemon=True, target=e._press_loop); t.start()
+    time.sleep(.4); before = e.watch.looks
+    e.cfg = config.clean({"keyboard": {"scene": {"effect": "typing"}}}); time.sleep(.5); e.watch.keys, e.watch.clicks = [(3, 4)], 1; time.sleep(.2)
+    during, seen = e.watch.looks, list(e._presses); e.cfg = config.clean({"on": False, "scene": {"effect": "typing"}}); time.sleep(.4)
+    e.stop_evt.set(); t.join()
+    assert before == 0 < during and seen[0][1:3] == (3, 4) and not e._presses and not e._clicks     # and nothing is kept
+
+
+def test_key_places_and_finding_games(tmp_path):
+    from rgbcenter import watch as w
+    at = w.CELLS; row = lambda text: [at[ord(x)] for x in text]
+    assert row("QWERTYUIOP") == [(2, c) for c in range(2, 12)] and row("ZXCVBNM") == [(4, c) for c in range(3, 10)]
+    assert at[0x20] == (5, 7) and at[0x0D] == (3, 14) and at[0x70] == (0, 3) and at[0x7B] == (0, 14) and at[0x65] == (3, 19)
+    assert len(set(at.values())) == len(at) and not set(at) & set(w.BUTTONS)
+    run = lambda *ps: [{"name": "", "path": p} for p in ps]; lib = [{"name": "All of D", "path": "D:\\Games\\Riot"}]
+    mine = [{"name": "Outer", "path": "D:\\Games\\A"}, {"name": "Inner", "path": "d:\\games\\a\\Two\\"}, {"name": "Exact", "path": "C:\\x\\launcher.exe"}]
+    assert w.find_game(run("D:\\GAMES\\A\\two\\play.exe"), mine)["name"] == "Inner"
+    assert w.find_game(run("D:\\Games\\AB\\play.exe"), mine) is None and w.find_game(run("C:\\x\\Launcher.exe"), mine)["name"] == "Exact"
+    assert w.find_game(run("D:\\Games\\Riot\\RiotClientUx.exe"), [], lib) is None and w.find_game(run("D:\\Games\\Riot\\bin\\VAL.exe"), [], lib)
+    f = tmp_path / "library.json"; x = w.Watch(f); assert x.library() == []
+    f.write_text(json.dumps({"games": {"1": {"name": "B", "folder": "D:\\G\\B"}, "2": {"name": "a", "folder": "D:\\G\\a"}, "3": {"name": "gone", "folder": "D:\\G\\c", "missing": True},
+                                        "4": {"name": "whole drive", "folder": "D:\\"}}}))
+    assert [g["name"] for g in x.library()] == ["a", "B"]; f.write_text("{broken"); assert len(x.library()) == 2
+    assert x.idle() >= 0 and x.busy() in (True, False) and all(p["path"].count("\\") > 1 for p in x.windows())
+
+
+def test_a_game_brings_its_own_look_and_gives_it_back(tmp_path):
+    e = watched(tmp_path, scene={"effect": "ocean"}, ram={"scene": {"effect": "fire"}},
+                games={"any": {"effect": "screen"}, "list": [{"name": "Doom", "path": "D:\\Games\\Doom", "scene": {"effect": "fire"}},
+                                                              {"name": "Chess", "path": "D:\\Games\\Chess", "scene": None}]})
+    e._track_game(); assert not e.playing and e.live["scene"]["effect"] == "ocean" and not e._gpu_due
+    e.watch.open = ["D:\\Games\\Doom\\doom.exe"]; e._track_game()
+    assert e.live["scene"]["effect"] == "fire" and e.live["ram"]["scene"] is None and e._gpu_due and e.cfg["scene"]["effect"] == "ocean"
+    assert e.status()["playing"] == {"name": "Doom", "effect": "fire"}
+    e.update({**e.cfg, "brightness": 50}); assert e.live["scene"]["effect"] == "fire" and e.live["brightness"] == 50
+    e.watch.open = []; e._track_game(); assert e.playing                    # one miss: it may be restarting
+    e._track_game(); assert not e.playing and e.live["scene"]["effect"] == "ocean" and e.live["ram"]["scene"]["effect"] == "fire"
+    e.watch.open = ["D:\\Games\\Halo\\halo.exe"]; e._track_game(); assert e.live["scene"]["effect"] == "screen"
+    e.watch.open = ["D:\\Games\\Chess\\c.exe"]; e._track_game(); assert e.live["scene"]["effect"] == "ocean"
+    e.watch.open = ["D:\\Games\\Doom\\doom.exe"]; e._track_game(); e.update({**e.cfg, "games": {**e.cfg["games"], "on": False}}); e._track_game()
+    assert e.live["scene"]["effect"] == "ocean"
+    assert config.clean({"games": {"list": [{"path": "D:\\"}, {"path": "D:\\Games"}, {"path": 5}, 7, {"path": "D:\\Games\\X"}]}})["games"]["list"] == [
+        {"name": "Game", "path": "D:\\Games\\X", "scene": None}]
+
+
+def test_lights_rest_while_nobody_is_there(tmp_path):
+    e = watched(tmp_path, scene={"effect": "static", "colors": ["#ffffff"]}, idle={"on": True, "minutes": 10})
+    shown = lambda: int(e._part(e.live, "x", None, 4, 1, False, 0)[0][0])
+    e._track_idle(5000); assert e._dim_to == 1 and shown() == 255
+    e.watch.away = 601; e._track_idle(5601); assert e._dim_to == engine.IDLE_DIM and not e._gpu_due     # the card is spared
+    e._advance(.25, e.live); assert 220 < shown() < 255                     # gently
+    for _ in range(20): e._advance(.25, e.live)
+    assert shown() == 51 and e.status()["away"]
+    e.watch.away = 0; e._track_idle(5700); e._advance(.25, e.live); e._advance(.25, e.live); assert shown() == 255
+    e.watch.away, e.watch.video = 5000, True; e._track_idle(6000); assert e._dim_to == 1
+    e.watch.video = False; e._track_idle(6300); assert e._dim_to == 1       # ten minutes from the end of the film
+    e._track_idle(6601); assert e._dim_to < 1
+    e.update({**e.cfg, "idle": {"on": True, "minutes": 10, "mode": "off", "card": True}}); e._gpu_due = 0; e._track_idle(6602)
+    assert e._dim_to == 0 and e._gpu_due and e.gpu_settings(e.live)["brightness"] == 0
+    e.watch.away = 0; e._gpu_due = 0; e._track_idle(6603); assert e._gpu_due and e.gpu_settings(e.live)["brightness"] == 100
+
+
+def test_focus_timer_fills_the_keyboard(tmp_path, monkeypatch):
+    clock = [1000.0]; monkeypatch.setattr(engine.time, "monotonic", lambda: clock[0])
+    e = watched(tmp_path, scene={"effect": "static", "colors": ["#ff0000"]}, keyboard={"boost": 0}); e.keyboard = k = Keys(); k.connected = True
+    look = lambda: e._keys(e.live).reshape(6, 22, 3).astype(int)
+    assert look()[0, 0, 0] == 255; e.set_focus(25)
+    lit = lambda: int((look().max(2) > 200).sum())
+    assert lit() == 0 and look().max() > 5; clock[0] += 750; assert lit() == 66 and (look()[:, :11].max(2) > 200).all()
+    assert e.status()["focus"]["left"] == 750 and e._part(e.live, "x", None, 4, 1, False, 0)[0][0] == 255    # the case keeps its look
+    clock[0] += 750; assert e.status()["focus"]["left"] == 0 and (look()[:, :, 1] > look()[:, :, 2]).all()    # time is up: green
+    k.connected = False; assert (e._part(e.live, "x", None, 4, 1, False, 0)[:, 0] == 0).all()                  # no keyboard: the case shows it
+    e.set_focus(None); assert look()[0, 0, 0] == 255 and e.status()["focus"] is None

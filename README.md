@@ -14,6 +14,8 @@ Setup > Stop ends the engine. Tests: `.venv\Scripts\python -m pytest tests`.
 | Razer keyboard | `rgbcenter/keyboard.py`, Razer's lighting service on localhost:54235 | Live, nothing saved. Needs Razer Synapse running; the service only answers to the name `localhost`, not 127.0.0.1 |
 | Logitech G502 HERO | `rgbcenter/mouse.py`, HID++ 2.0 feature `0x8070` | Colours are marked temporary, never saved. Software control must be (1, 1) or the mouse ignores them. Do not use its Dynamic Lighting (HID LampArray) device: it hangs |
 
+- Windows' Dynamic Lighting must be off for the mouse (Settings > Personalization > Dynamic Lighting), or it fights over the colours. The Mouse card says so when that happens.
+- `rgbcenter/watch.py` reads `../GameCenter/library.json` (read only) to list games; without it, games are picked from open programs.
 - `data/config.json`: settings. `data/rgbcenter.log`: log. `data/factory_state.json`: lighting registers before the first write.
 - `tools/identify.py`: header 1 red, 2 green, 3 blue, JAF yellow, 12V magenta. Stop the engine first.
 - `tools/signal_test.py`: loops four signal methods; if one device flickers in all four, suspect its hub or cable. Stop the engine first.

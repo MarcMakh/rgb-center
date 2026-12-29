@@ -89,6 +89,9 @@ def make_handler(engine, port, shutdown):
                                  "group": v[5], "rainbow": k in RAINBOW_OK}
                                 for k, v in EFFECTS.items()],
                     "headers": {h: v[4] for h, v in HEADERS.items()}, "gpu_modes": list(MODES)})
+            if path == "/api/games":        # to pick from
+                w = engine.watch
+                return self.reply({"library": w.library() if w else [], "open": w.windows() if w else []})
             if path == "/api/live":
                 return self.reply({"frames": engine.snapshot(), "status": engine.status(),
                                    "page": (ROOT / "web" / "index.html").stat().st_mtime_ns // 10**6})
@@ -117,6 +120,12 @@ def make_handler(engine, port, shutdown):
                 if self.path == "/api/alert_test":
                     engine.test_alert()
                     return self.reply({"ok": True})
+                if self.path == "/api/focus":
+                    engine.set_focus(float(body["minutes"]) if body.get("minutes") else None)
+                    return self.reply({"ok": True})
+                if self.path == "/api/windows_lighting":
+                    os.startfile("ms-settings:personalization-lighting")
+                    return self.reply({"ok": True})
                 if self.path == "/api/cputemp":
                     ok = admin_setup(CPU_SCRIPT, bool(body.get("remove")))
                     return self.reply({"ok": ok, "error": "" if ok else "Windows permission was declined"})
@@ -127,7 +136,7 @@ def make_handler(engine, port, shutdown):
                     self.reply({"ok": True})
                     return shutdown()
                 self.reply({"error": "not found"}, 404)
-            except (ValueError, OSError, subprocess.SubprocessError) as e:
+            except (ValueError, TypeError, OSError, subprocess.SubprocessError) as e:
                 self.reply({"error": str(e)}, 400)
 
     return Handler
@@ -141,12 +150,13 @@ def serve(port, data):
     from rgbcenter.msi import MsiBoard
     from rgbcenter.ram import Ram
     from rgbcenter.screen import Screen
+    from rgbcenter.watch import Watch
     from rgbcenter.zotac import ZotacGpu
     data.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
                         handlers=[RotatingFileHandler(data / "rgbcenter.log", maxBytes=300_000, backupCount=1)])
     engine = Engine(data / "config.json", MsiBoard(), ZotacGpu(), Ram(), cpu=CpuTemp(), screen=Screen(), keyboard=Keyboard(),
-                    mouse=Mouse())
+                    mouse=Mouse(), watch=Watch(ROOT.parent / "GameCenter" / "library.json"))
 
     class Server(ThreadingHTTPServer):
         daemon_threads = True

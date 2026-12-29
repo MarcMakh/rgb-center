@@ -64,6 +64,7 @@ Everything talks over `127.0.0.1`, so nothing is reachable from another computer
 | `rgbcenter/ram.py` | RAM, through OpenRGB |
 | `rgbcenter/keyboard.py` | Razer keyboard, through Razer's lighting service |
 | `rgbcenter/mouse.py` | Logitech G502 HERO mouse |
+| `rgbcenter/watch.py` | Key presses, time away and which game is running |
 | `rgbcenter/screen.py` | Reads screen colours for Match the screen |
 | `rgbcenter/cputemp.py`, `tools/cputemp.cs` | CPU temperature: the reader and its helper |
 | `rgbcenter/taskbar.py` | Gives the window its own taskbar icon |
@@ -110,10 +111,11 @@ driver. It takes no commands and only reads the sensor when asked.
 
 | Group | Effects |
 |---|---|
-| Simple | Solid, Breathing, Colour cycle, Rainbow wave, Gradient flow, Colour wipe |
-| Movement | Comet, Rainbow comet, Meteor shower, Colliding comets, Scanner, Fan spin |
-| Calm | Aurora, Ocean, Lava lamp |
-| Lively | Twinkle, Ripple, Plasma, Fire |
+| Simple | Solid, Breathing, Colour cycle, Rainbow wave, Gradient flow, Colour wipe, Heartbeat |
+| Movement | Comet, Rainbow comet, Meteor shower, Colliding comets, Scanner, Fan spin, Rain, Double helix |
+| Calm | Aurora, Ocean, Lava lamp, Candlelight |
+| Lively | Twinkle, Ripple, Plasma, Fire, Fireworks, Snake |
+| Reacts to you | Typing ripples |
 | Follows your PC | Temperature, Load meter, Time of day, Match the screen |
 
 | Feature | How it works |
@@ -122,12 +124,16 @@ driver. It takes no commands and only reads the sensor when asked.
 | Stop effects | Holds every light on one steady colour, then brings the effects back |
 | Turn lights off | Everything goes dark and the last look is remembered |
 | Temperature | Follows the graphics card (35 to 80°C) or the CPU (40 to 105°C), from blue to red |
-| Rainbow colours | Colour wipe, Meteor shower, Colliding comets, Scanner, Fan spin, Twinkle and Ripple can use every colour instead of the chosen ones |
+| Rainbow colours | Colour wipe, Meteor shower, Colliding comets, Scanner, Fan spin, Twinkle, Ripple, Rain, Fireworks, Heartbeat and Typing ripples can use every colour instead of the chosen ones |
 | Fan spin | Neighbouring fans turn opposite ways. Needs the right number of fans and LEDs in Setup |
 | Keyboard | Patterns cross the keys left to right. Ripple spreads in rings and Match the screen lines up with the monitor |
 | Load meter | Each fan, cable and RAM stick fills from green to red with CPU or graphics card use, read twice a second. Also needs the right counts in Setup |
 | Time of day | Warm morning, white midday, deep orange evening and dim night, from the PC's clock. The graphics card changes six times a day |
 | Match the screen | The lights follow whichever monitor you pick, including HDR ones. The graphics card shrinks the picture first, so it costs about 2% of one CPU core. It is read only while in use and never saved |
+| Typing ripples | Each key sends out a ring from its own place, and clicks pulse the mouse. Keys are looked at only while this is in use. Only the place on the keyboard is noted, for a few seconds, and nothing is saved or sent |
+| A look for each game | The lights change when a chosen game has a window open and change back when it closes. Games come from Game Center's list, if that app is in the folder next to this one, or from the programs open right now. Launchers and updaters don't count |
+| When you're away | After a set time without input, the lights dim or go out. They stay on during games and while a video keeps the screen awake. The graphics card joins in only if asked, to spare its memory |
+| Focus timer | The keyboard fills key by key, then glows for a minute and a half when the time is up. Without a keyboard, the other lights show it |
 | Overheat alert | Pulses red when the CPU stays at 95°C or the graphics card at 84°C for 5 seconds. Both can be changed |
 | Match the card's timing | On Colour cycle, tapping when the card turns red makes the other lights follow the card |
 | Saved looks | Name a look and bring it back with one click |
@@ -167,6 +173,8 @@ Settings and logs are kept in `data`, which is not part of this repository.
 | Colours looked pale on the HDR monitor | Windows' conversion to normal colour came out about twice as bright | Read the HDR picture itself and scale it by the monitor's own white level |
 | The mouse accepted colours but didn't show them | G HUB leaves the mouse in partial software control | Switch software control fully on, and hand it back on closing |
 | Mouse lights stopped answering through Windows Dynamic Lighting | Logitech's service behind it got stuck after one unexpected request | Talk to the mouse directly instead |
+| Mouse lights kept dropping out | Windows' Dynamic Lighting was colouring the mouse too, and replies got lost when both talked at once | Ask again, ride out short silences, and point to the Windows setting that turns it off |
+| Two crossing strands looked like white flashes | Their colours added up | One strand passes in front of the other |
 | Taskbar pin showed Python | The window shared Python's identity | The window has its own app ID and relaunch command |
 
 **The most useful lesson:** test one thing at a time and check by eye. The fan flicker looked like a software
@@ -179,6 +187,7 @@ problem until four signal methods all flickered on the fans but stayed clean on 
 - **Checks before writing:** the graphics card driver stops unless the card and its lighting firmware are the expected ones.
 - **Administrator rights are kept small:** the engine and window run as a normal user. Only the two helpers are
   elevated, and their files sit in Program Files, where only administrators can change them.
+- **Key presses stay private:** they become a place on the keyboard straight away. Which key it was is never kept.
 - **Local only:** requests from other websites are refused.
 - **Gentle alerts:** the overheat pulse is a slow swell, not a strobe.
 - **5V and 12V:** never plug a 3-pin ARGB light into the 4-pin `JRGB1` header. It is 12V and can burn out the LEDs.
@@ -193,7 +202,7 @@ Run the tests with:
 .venv\Scripts\python -m pytest tests
 ```
 
-There are 149 tests. They use stand-ins for the hardware, so they never touch the real lights.
+There are 176 tests. They use stand-ins for the hardware, so they never touch the real lights.
 
 The scripts in `tools` were used to answer one question each on the real hardware, such as
 `identify.py` (which header is which), `signal_test.py` (is a flicker the signal or the wiring?) and
@@ -204,6 +213,7 @@ The scripts in `tools` were used to answer one question each on the real hardwar
 - The graphics card can't move in exact step with the other lights, because it runs its own animations.
 - Colour cycle timing relies on the card changing colour at an even pace, which hasn't been confirmed.
 - Match the screen has been tested on the desktop, not yet in a game. Protected video may show as black.
+- Game looks have been tested with ordinary programs, not yet with a real game.
 - The overheat alert has been checked with its test button and simulated temperatures, not a real overheat.
 - Parts that share one header through a splitter always show the same thing.
 

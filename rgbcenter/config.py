@@ -25,6 +25,9 @@ DEFAULT = {
     "gpu": {"name": "Graphics card", "mode": "follow", "color": "#7c3aed", "speed": 50, "pace": 0, "sync": {}},
     "alert": {"on": True, "cpu": 95, "gpu": 84},     # limits: CPU 105, this card 88
     "saved": [],
+    "games": {"on": True, "any": None, "list": []},
+    "idle": {"on": False, "minutes": 10, "mode": "dim", "card": False},
+    "focus": {"minutes": 25, "color": "#00c8ff", "done": "#00ff66"},
 }
 
 
@@ -116,7 +119,25 @@ def clean(raw):
     saved = raw.get("saved") if isinstance(raw.get("saved"), list) else []
     c["saved"] = [{"name": _name(s.get("name"), "Scene"), "scene": clean_scene(s.get("scene"))}
                   for s in saved[:40] if isinstance(s, dict) and clean_scene(s.get("scene"))]
+    ga = raw.get("games") if isinstance(raw.get("games"), dict) else {}
+    # A place must be a program or a folder of its own, never a whole drive. No scene: leave the lights alone.
+    c["games"] = {"on": bool(ga.get("on", True)), "any": clean_scene(ga.get("any")),
+                  "list": [{"name": _name(g.get("name"), "Game"), "path": g["path"][:300], "scene": clean_scene(g.get("scene"))}
+                           for g in (ga["list"][:200] if isinstance(ga.get("list"), list) else [])
+                           if isinstance(g, dict) and isinstance(g.get("path"), str) and g["path"].rstrip("\\").count("\\") > 1]}
+    i = raw.get("idle") if isinstance(raw.get("idle"), dict) else {}
+    c["idle"] = {"on": bool(i.get("on")), "minutes": _int(i.get("minutes"), 1, 120, 10),
+                 "mode": "off" if i.get("mode") == "off" else "dim", "card": bool(i.get("card"))}
+    f = raw.get("focus") if isinstance(raw.get("focus"), dict) else {}
+    c["focus"] = {"minutes": _int(f.get("minutes"), 1, 180, 25), "color": _color(f.get("color"), "#00c8ff"),
+                  "done": _color(f.get("done"), "#00ff66")}
     return c
+
+
+def with_look(c, scene):
+    """The same settings with one look on every part."""
+    return {**c, "scene": scene, **{k: {**c[k], "scene": None} for k in ("ram", "keyboard", "mouse")},
+            "headers": {h: [{**p, "scene": None} for p in ps] for h, ps in c["headers"].items()}}
 
 
 def stilled(c):

@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import ctypes
 import logging
+from collections import deque
 import threading
 import time
 
 import numpy as np
 
 from . import config as cfgmod
-from .effects import CYCLE_RATE, EFFECTS, RAINBOW_OK, level, render
+from .effects import CYCLE_RATE, EFFECTS, RAINBOW_OK, focus, level, render
 from .keyboard import COLS, ROWS
 from .msi import HEADERS
+from .watch import find_game
 
 log = logging.getLogger("rgbcenter")
 FPS, RAM_FPS, KEY_FPS, MOUSE_FPS = 40, 12, 25, 20
@@ -20,21 +22,30 @@ TEMP_BANDS = {"gpu": (50, 65), "cpu": (65, 95)}
 # the card saves every change, so it only gets cool / warm / hot
 GPU_BAND_TEMPS, GPU_BAND_HOLD = (40, 58, 75), 60
 ALERT_HOLD, ALERT_CLEAR, ALERT_DROP = 5, 10, 5   # s too hot to start, s cooler to end, degrees cooler
+IDLE_DIM, FOCUS_GLOW = 0.2, 90     # brightness while away; seconds the keyboard glows when time is up
 ALERT_PULSE = 1.4           # seconds per pulse: a slow swell, never a strobe
 # Closest effect each device can run by itself.
 GPU_MAP = {"static": "static", "gradient": "glide", "rainbow": "prism", "cycle": "fade", "breathing": "breathe",
            "comet": "beacon", "comet_rainbow": "prism", "twinkle": "bokeh", "fire": "static", "temperature": "static",
            "screen": "static", "wipe": "glide", "meteors": "beacon", "collide": "beacon", "scanner": "beacon",
            "spin": "beacon", "aurora": "glide", "ocean": "glide", "lava": "glide", "ripple": "bokeh", "plasma": "prism",
-           "load": "static", "daytime": "static"}
+           "load": "static", "daytime": "static", "heartbeat": "breathe", "rain": "beacon", "helix": "glide",
+           "candle": "static", "fireworks": "bokeh", "snake": "beacon", "typing": "static"}
 MSI_MAP = {"static": "static", "gradient": "wave", "rainbow": "wave", "cycle": "wave", "breathing": "breathing",
            "comet": "meteor", "comet_rainbow": "wave", "twinkle": "lightning", "fire": "fire", "temperature": "static",
            "screen": "static", "wipe": "wave", "meteors": "meteor", "collide": "meteor", "scanner": "meteor",
            "spin": "meteor", "aurora": "wave", "ocean": "wave", "lava": "wave", "ripple": "wave", "plasma": "wave",
-           "load": "static", "daytime": "static"}
+           "load": "static", "daytime": "static", "heartbeat": "breathing", "rain": "meteor", "helix": "wave",
+           "candle": "static", "fireworks": "lightning", "snake": "meteor", "typing": "static"}
+OWN_COLOUR = {"fire": (255, 70, 0), "candle": (255, 80, 6)}     # when a device can only hold one
 # Time of day on the card: one colour per part of the day (from this hour, colour of that hour),
 # so it is saved to the card's memory a handful of times a day.
 DAY_PARTS = [(0, 2), (5.5, 6.5), (8, 9), (11, 13), (16.5, 17.5), (18.5, 19.5), (21, 2)]
+
+
+def pace(s):
+    """How fast an effect's own clock runs."""
+    return 0.25 * 12 ** (s["speed"] / 100)
 
 
 def is_rainbow(s):
@@ -97,7 +108,8 @@ def keys(s):
     if s["effect"] == "screen":
         u = col / (COLS - 1) / 2                            # the effect runs across and back: only go across
     spot = np.arctan2(row - (ROWS - 1) / 2, x - (COLS - 1) / 2) / (2 * np.pi) % 1 if s["effect"] == "spin" else col / COLS
-    return u, {"ring": True, "fan": True, "unit": np.zeros(len(u), int), "count": COLS, "spot": spot, "y": row * step}
+    return u, {"ring": True, "fan": True, "unit": np.zeros(len(u), int), "count": COLS, "spot": spot, "y": row * step,
+               "row": row, "col": x}
 
 
 def lift(f, brightness, boost):
@@ -153,8 +165,13 @@ class CpuLoad:
 
 
 class Engine:
-    def __init__(self, path, msi, gpu, ram, temp=None, cpu=None, screen=None, keyboard=None, mouse=None):
-        self.path, self.msi, self.gpu, self.ram = path, msi, gpu, ram
+    def __init__(self, path, msi, gpu, ram, temp=None, cpu=None, screen=None, keyboard=None, mouse=None, watch=None):
+        self.path, self.msi, self.gpu, self.ram, self.watch = path, msi, gpu, ram, watch
+        self.playing = self.focus = None        # {"name", "scene"} of the game on now; {"start", "length"}
+        self._missed, self._games_due = 0, 0.0
+        self._dim = self._dim_to = 1.0          # brightness while nobody is there
+        self._busy_at = -1e9
+        self._presses, self._clicks, self._press_no = deque(maxlen=16), deque(maxlen=5), 0
         self.cfg = cfgmod.load(path)
         self.lock = threading.RLock()
         self.stop_evt = threading.Event()
@@ -190,12 +207,14 @@ class Engine:
 
     @cfg.setter
     def cfg(self, c):
-        self._cfg, self.live = c, cfgmod.stilled(c)     # settings as chosen, and what is shown
+        # Settings as chosen, and what is shown: a game can bring its own look.
+        g = self.playing
+        self._cfg, self.live = c, cfgmod.stilled(cfgmod.with_look(c, g["scene"]) if g and g["scene"] else c)
 
     # -- control ----------------------------------------------------------
     def start(self):
         for f in (self._msi_loop, self._ram_loop, self._slow_loop) + ((self._cpu_loop,) if self.cpu else ()) + (
-                (self._screen_loop,) if self.screen else ()):
+                (self._screen_loop,) if self.screen else ()) + ((self._watch_loop, self._press_loop) if self.watch else ()):
             t = threading.Thread(target=f, daemon=True, name=f.__name__)
             t.start()
             self.threads.append(t)
@@ -210,7 +229,7 @@ class Engine:
         with self.lock:
             now = time.monotonic()
             new["gpu"]["sync"] = self.cfg["gpu"]["sync"]    # only tap() changes this, not a stale window
-            gpu_keys = ("on", "still", "brightness", "scene", "gpu")
+            gpu_keys = ("on", "still", "brightness", "scene", "gpu", "idle")
             if any(new[k] != self.cfg[k] for k in gpu_keys):
                 # Sliders and colour pickers send a stream of values: let them settle.
                 # The first value of a burst still goes straight out, so one click is never late.
@@ -220,11 +239,107 @@ class Engine:
                 if any(new["scene"][k] != self.cfg["scene"][k] for k in ("effect", "source")):
                     src = new["scene"]["source"]
                     self._band = self._band_for(self.ctx[src + "_temp"], src)
+            if new["games"] != self.cfg["games"]:
+                self._games_due = 0.0           # look again right away
             self.cfg = new
             self._rev += 1
             self._save_due = now + 0.5
         self.wake.set()
         return new
+
+    # -- things that happen by themselves ---------------------------------
+    def _look_changed(self):
+        """Something other than the settings changed what is shown."""
+        with self.lock:
+            self.cfg = self.cfg
+            src = self.live["scene"]["source"]
+            self._band = self._band_for(self.ctx[src + "_temp"], src)
+            self._gpu_due = time.monotonic()
+        self._gpu_wake.set()
+        self.wake.set()
+
+    def _track_game(self):
+        """Swap in a game's look while it runs. Two misses in a row end it: games restart themselves."""
+        g, found = self.cfg["games"], None
+        if g["on"] and (g["list"] or g["any"]):
+            hit = find_game(self.watch.windows(), g["list"], self.watch.library() if g["any"] else ())
+            if hit:
+                found = {"name": hit["name"], "scene": hit["scene"] if "scene" in hit else g["any"]}
+        self._missed = 0 if found or not self.playing else self._missed + 1
+        if found != self.playing and (found or self._missed > 1 or not g["on"]):
+            self.playing, self._missed = found, 0
+            self._look_changed()
+
+    def _track_idle(self, now):
+        i, to = self.cfg["idle"], 1.0
+        if i["on"]:
+            if self.playing or self.focus or self.watch.busy():
+                self._busy_at = now             # playing with a controller, or watching something
+            if min(self.watch.idle(), now - self._busy_at) >= i["minutes"] * 60:
+                to = 0.0 if i["mode"] == "off" else IDLE_DIM
+        if to != self._dim_to:
+            self._dim_to = to
+            if i["card"] or self._card_dim() != 1:
+                self._gpu_due = now
+                self._gpu_wake.set()
+            self.wake.set()
+
+    def _card_dim(self):
+        return self._dim_to if self.cfg["idle"]["card"] else 1
+
+    def _watch_loop(self):
+        while not self.stop_evt.is_set():
+            now = time.monotonic()
+            try:
+                if now >= self._games_due:
+                    self._games_due = now + 3
+                    self._track_game()
+                self._track_idle(now)
+            except (OSError, ValueError) as e:
+                log.warning("watching the PC: %s", e)
+            if self.focus and now > self.focus["start"] + self.focus["length"] + FOCUS_GLOW:
+                self.set_focus(None)
+            self.stop_evt.wait(0.25)
+
+    def _press_loop(self):
+        """Reads the keys only while Typing ripples is on show."""
+        while not self.stop_evt.is_set():
+            if not self._scene_with(self.live, "typing"):
+                self._presses.clear()
+                self._clicks.clear()
+                self.stop_evt.wait(0.3)
+                continue
+            cells, clicks = self.watch.presses()
+            now = time.monotonic()
+            for cell in cells:
+                self._press_no += 1
+                self._presses.append((now, *cell, self._press_no))
+            if clicks:
+                self._press_no += 1
+                self._clicks.append((now, self._press_no))
+            self.stop_evt.wait(0.016)
+
+    def set_focus(self, minutes):
+        """Start the focus timer, or stop it with None."""
+        self.focus = {"start": time.monotonic(), "length": max(1, min(180, minutes)) * 60} if minutes else None
+        self.wake.set()
+
+    def _focus_done(self):
+        """How far the timer has come: 0 to 1, or None when it is not running."""
+        f = self.focus
+        return min(1.0, (time.monotonic() - f["start"]) / f["length"]) if f else None
+
+    def _focus_frame(self, c, spot, count):
+        done, f = self._focus_done(), c["focus"]
+        done = 1.0 if done is None else done    # stopped a moment ago
+        col = [v / 255 for v in rgb(f["done"] if done >= 1 else f["color"])]
+        b = c["brightness"] / 100 if c["on"] else 0
+        light = focus(np.asarray(spot, float), count, done, time.monotonic(), col)
+        return (light ** 2 * b * 255 + 0.5).astype(np.uint8)
+
+    def _focus_everywhere(self, c):
+        """The timer lives on the keyboard; without one, the other lights show it."""
+        return self.focus and not self.alert and not (self.keyboard and self.keyboard.connected and c["keyboard"]["on"])
 
     # -- matching the card's own clock ------------------------------------
     def _sync_speed(self, c):
@@ -331,6 +446,8 @@ class Engine:
             s = parts[0]["scene"] or c["scene"]
             mode = MSI_MAP[s["effect"]] if c["on"] and c["brightness"] else "off"
             cols = [one_colour("daytime", {"hour": hour_now()})] if s["effect"] == "daytime" else [rgb(x) for x in s["colors"]]
+            if s["effect"] == "candle":
+                cols = [OWN_COLOUR["candle"]]
             self.msi.set_effect(h, mode, cols[:1] if mode in ("static", "breathing") else cols,
                                 speed=s["speed"] // 34, brightness=max(1, round(c["brightness"] / 20)),
                                 rainbow=is_rainbow(s), reverse=s["reverse"],
@@ -346,7 +463,7 @@ class Engine:
                 now = self.ctx.get(shown, raw)
                 self.ctx[shown] = now + (raw - now) * min(1.0, dt / tau)
 
-        s = self._screen_scene(c)
+        s = self._scene_with(c, "screen")
         if s and self._seen is not None:
             if self._shown is None:
                 self._shown = self._seen
@@ -354,7 +471,8 @@ class Engine:
             self._shown = self._shown + (self._seen - self._shown) * (1 - np.exp(-dt / tau))
 
         def step(key, s):
-            self._phase[key] = self._phase.get(key, 0.0) + dt * 0.25 * 12 ** (s["speed"] / 100)
+            self._phase[key] = self._phase.get(key, 0.0) + dt * pace(s)
+        self._dim += max(-dt / 2.5, min(dt / 0.4, self._dim_to - self._dim))     # gently down, quickly back
         step("main", c["scene"])
         hue = self._card_hue(c, time.monotonic())
         if hue is not None:         # everything else follows the card
@@ -366,8 +484,12 @@ class Engine:
 
     def _part(self, c, key, scene, leds, units, reverse, first, fan=False):
         s = scene or c["scene"]
+        if s["effect"] == "rain" and key == "ram":
+            reverse = not reverse               # the sticks are numbered from the bottom: rain falls
         u = coords(leds, units, reverse != s["reverse"], s["flow"], first, s["size"])
         unit, k, n = places(leds, units)
+        if self._focus_everywhere(c):
+            return self._focus_frame(c, k / n, n)
         flip = reverse != (s["reverse"] and s["effect"] != "load")      # a gauge always fills from the start
         return self._draw(c, key if scene else "main", s, u, np.arange(first, first + leds, dtype=float), {
             "ring": s["flow"] == "each", "fan": fan, "count": n, "spot": (n - 1 - k if flip else k) / n,
@@ -376,14 +498,19 @@ class Engine:
     def _keys(self, c):
         s = c["keyboard"]["scene"]
         u, ctx = keys(s or c["scene"])
-        f = self._draw(c, "keyboard" if s else "main", s or c["scene"], u, np.arange(len(u), dtype=float), ctx)
-        return f if self.alert else lift(f, c["brightness"], c["keyboard"]["boost"])
+        if self.focus and not self.alert:       # key by key: down each column, then on to the next
+            n = ROWS * COLS
+            f = self._focus_frame(c, (np.tile(np.arange(COLS), ROWS) * ROWS + np.repeat(np.arange(ROWS), COLS)) / n, n)
+        else:
+            f = self._draw(c, "keyboard" if s else "main", s or c["scene"], u, np.arange(len(u), dtype=float), ctx)
+        return f if self.alert else lift(f, max(1, c["brightness"] * (1 if self.focus else self._dim)), c["keyboard"]["boost"])
 
     def _mouse(self, c):
         """Two lights so close together that they act as one spot."""
-        s = c["mouse"]["scene"]
+        s, now = c["mouse"]["scene"], time.monotonic()
         return self._draw(c, "mouse" if s else "main", s or c["scene"], np.array([0.0, 0.1]), np.arange(2.0), {
-            "ring": True, "fan": False, "unit": np.zeros(2, int), "count": 1, "spot": np.zeros(2), "spread": False})
+            "ring": True, "fan": False, "unit": np.zeros(2, int), "count": 1, "spot": np.zeros(2), "spread": False,
+            "clicks": [(now - t, n) for t, n in list(self._clicks) if now - t < 3]})
 
     def _draw(self, c, clock, s, u, idx, where):
         """One frame for one part. where: what the effect needs to know about its shape."""
@@ -393,17 +520,20 @@ class Engine:
             f[:, 0] = round(255 * max(c["brightness"], 50) / 100 * (0.06 + 0.94 * swell))
             return f
         cols = [tuple(v / 255 for v in rgb(x)) for x in s["colors"]]
-        b = c["brightness"] / 100 if c["on"] else 0
+        b = c["brightness"] / 100 * self._dim if c["on"] else 0
         ctx = {"temp": self.ctx.get("temp_cpu" if s["source"] == "cpu" else "temp"), "source": s["source"],
                "load": self.ctx.get("load_" + s["source"]), "hour": hour_now(), "rainbow": s["rainbow"],
                "screen": self._shown, "spread": s["spread"], **where}
+        if s["effect"] == "typing":
+            now = time.monotonic()
+            ctx.update(rate=pace(s), hits=[(row, col, now - t, n) for t, row, col, n in list(self._presses) if now - t < 5])
         return render(s["effect"], u, idx, self._phase.get(clock, 0.0), cols, b, ctx)
 
     def _fade(self, key, frame, c, scene):
         """Cross-fade when the look changes, instead of cutting straight to it."""
         s, now = scene or c["scene"], time.monotonic()
         look = (c["on"], c["brightness"], s["effect"], tuple(s["colors"]), s["reverse"], s["flow"], s["size"], s["source"],
-                s["spread"], s["rainbow"], bool(self.alert))
+                s["spread"], s["rainbow"], bool(self.alert), bool(self.focus), (self._focus_done() or 0) >= 1)
         st = self._looks.get(key)
         if st is None or st["shown"].shape != frame.shape:
             st = self._looks[key] = {"look": look, "old": frame, "start": -FADE, "shown": frame}
@@ -480,7 +610,7 @@ class Engine:
                 self.stop_evt.wait(3)
                 continue
             took = time.monotonic() - now
-            animated = self.identify is None and c["on"] and (self.alert or any(
+            animated = self.identify is None and c["on"] and (self.alert or self.focus or self._dim != self._dim_to or any(
                 EFFECTS[s["effect"]][4] for s in
                 [c["scene"]] + [p["scene"] for ps in c["headers"].values() for p in ps if p["scene"]]))
             self.fps = 0.9 * self.fps + 0.1 / max(took, 1 / FPS)
@@ -499,7 +629,7 @@ class Engine:
             c = self.live
             s = c["ram"]["scene"]
             if s:
-                self._phase["ram"] = self._phase.get("ram", 0.0) + dt * 0.25 * 12 ** (s["speed"] / 100)
+                self._phase["ram"] = self._phase.get("ram", 0.0) + dt * pace(s)
             if not self.ram.connected:
                 if now >= retry:
                     retry = now + 5
@@ -534,7 +664,7 @@ class Engine:
             c = self.live
             s = c[key]["scene"]
             if s:
-                self._phase[key] = self._phase.get(key, 0.0) + dt * 0.25 * 12 ** (s["speed"] / 100)
+                self._phase[key] = self._phase.get(key, 0.0) + dt * pace(s)
             if not c[key]["on"]:
                 if dev.connected:
                     dev.close()
@@ -571,7 +701,7 @@ class Engine:
 
     def gpu_settings(self, c):
         g, s = c["gpu"], c["scene"]
-        b = c["brightness"] if c["on"] else 0
+        b = round(c["brightness"] * self._card_dim()) if c["on"] else 0
         if g["mode"] == "off" or not b:
             return dict(mode="static", c1=(0, 0, 0), brightness=0)
         if self.alert:
@@ -580,9 +710,9 @@ class Engine:
             return dict(mode=g["mode"], c1=rgb(g["color"]), brightness=b, speed=g["speed"])
         cols = [rgb(x) for x in s["colors"]]
         mode = "prism" if is_rainbow(s) and s["effect"] in RAINBOW_OK else GPU_MAP[s["effect"]]
-        if s["effect"] in ("comet", "breathing", "meteors", "collide", "scanner", "spin") or mode == "glide":
+        if s["effect"] in ("comet", "breathing", "meteors", "collide", "scanner", "spin", "heartbeat", "rain", "snake") or mode == "glide":
             cols = [tuple(int(v) for v in x) for x in np.rint(level(np.array(cols) / 255) * 255)]
-        c1 = (255, 70, 0) if s["effect"] == "fire" else cols[0]
+        c1 = OWN_COLOUR.get(s["effect"], cols[0])
         if s["effect"] == "temperature":
             t = GPU_BAND_TEMPS[self._band or 0]
             c1 = one_colour("temperature", {"temp": t})
@@ -649,12 +779,12 @@ class Engine:
             self.stop_evt.wait(2 if self.ctx["cpu_temp"] is not None else 5)
 
     @staticmethod
-    def _screen_scene(c):
-        """The first look that needs the screen, or None: nothing is captured otherwise."""
+    def _scene_with(c, effect):
+        """The first look that uses this effect, or None: the screen and the keys are only read when needed."""
         if not c["on"]:
             return None
         looks = [c["scene"], c["ram"]["scene"], c["keyboard"]["scene"], c["mouse"]["scene"]] + [p["scene"] for ps in c["headers"].values() for p in ps]
-        return next((s for s in looks if s and s["effect"] == "screen"), None)
+        return next((s for s in looks if s and s["effect"] == effect), None)
 
     def _screen_loop(self):
         from .screen import columns
@@ -664,7 +794,7 @@ class Engine:
         except OSError as e:
             log.warning("screens: %s", e)
         while not self.stop_evt.is_set():
-            s = self._screen_scene(self.live)
+            s = self._scene_with(self.live, "screen")
             if s is None:
                 if self.screen.display is not None:
                     self.screen.close()
@@ -752,14 +882,18 @@ class Engine:
 
     # -- for the UI -------------------------------------------------------
     def status(self):
+        f, g = self.focus, self.playing
         return {"msi": {"ok": self.msi.connected, "error": self.errors["msi"], "fps": round(self.fps)},
                 "gpu": {"ok": self.gpu.connected, "error": self.errors["gpu"], "version": self.gpu.version},
                 "ram": {"ok": self.ram.connected, "error": self.errors["ram"], "leds": self.ram.leds()},
-                **{k: {"ok": bool(d and d.connected), "error": self.errors[k], "name": d.name if d else ""}
+                **{k: {"ok": bool(d and d.connected), "error": self.errors[k], "name": d.name if d else "",
+                       "shared": bool(getattr(d, "shared", False))}
                    for k, d in (("keyboard", self.keyboard), ("mouse", self.mouse))},
                 "gpu_temp": self.ctx["gpu_temp"], "cpu_temp": self.ctx["cpu_temp"],
                 "cpu_error": self.cpu.error if self.cpu else "", "sync": self.sync_status(), "identify": self.identify,
                 "alert": self.alert, "cpu_load": self.ctx["cpu_load"], "gpu_load": self.ctx["gpu_load"],
+                "playing": g and {"name": g["name"], "effect": (g["scene"] or {}).get("effect")},
+                "away": self._dim_to < 1, "focus": f and {"left": max(0, round(f["start"] + f["length"] - time.monotonic()))},
                 "displays": self.displays, "screen_error": self.errors["screen"]}
 
     def snapshot(self):
